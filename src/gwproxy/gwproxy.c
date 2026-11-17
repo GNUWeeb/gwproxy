@@ -10,7 +10,9 @@
 #include <gwproxy/gwproxy.h>
 #include <gwproxy/upstream.h>
 #include <gwproxy/common.h>
+#include <gwproxy/ascii.h>
 #include <gwproxy/log.h>
+#include <gwproxy/rand.h>
 #include <gwproxy/acl.h>
 #include <gwproxy/ev/epoll.h>
 #ifdef CONFIG_IO_URING
@@ -38,9 +40,6 @@
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/socket.h>
-#ifdef CONFIG_HAVE_GETRANDOM
-#include <sys/random.h>
-#endif
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -258,8 +257,9 @@ static void show_help(const char *app)
 
 /*
  * Whether --event-loop selects the io_uring backend. "iou" is an accepted
- * alias for "io_uring" (see gwp_ctx_parse_ev()), so both spellings must be
- * recognised when gating features that io_uring does not support yet.
+ * alias for "io_uring"; this is the one place that knows both spellings,
+ * so gwp_ctx_parse_ev() and the checks that gate features io_uring does
+ * not support yet all ask it.
  */
 static bool ev_is_io_uring(const struct gwp_cfg *cfg)
 {
@@ -270,9 +270,10 @@ static bool ev_is_io_uring(const struct gwp_cfg *cfg)
 
 /*
  * Locate the password of an --upstream-proxy URL the way gwp_parse_upstream()
- * splits it: the "user:pass" before the last '@' after the scheme, the
- * password after its first ':'. Works on malformed URLs too, so an error
- * message can leave the password out. Returns false when there is none;
+ * splits it (gwp_upstream_split_creds()): the "user:pass" before the last '@'
+ * after the scheme, the password after its first ':'. Works on malformed URLs
+ * too (any scheme, any length), so an error message can leave the password
+ * out. Returns false when there is none;
  * otherwise the password spans @url[*off, *off + *len), possibly empty.
  */
 static bool upstream_pass_span(const char *url, size_t *off, size_t *len)
@@ -352,7 +353,7 @@ static const char *opt_name(int c)
 static int opt_num(int c, const char *arg, long long min, long long max,
 		   bool hex, long long *out)
 {
-	unsigned long long v = 0, d, lim = (unsigned long long)max, base = 10;
+	unsigned long long v, lim = (unsigned long long)max;
 	const char *p = arg, *why = "";
 	bool neg = false;
 
@@ -361,31 +362,10 @@ static int opt_num(int c, const char *arg, long long min, long long max,
 		lim = -(unsigned long long)min;
 		p++;
 	}
-	if (*p < '0' || *p > '9')
+	if (gwp_parse_unum(p, hex, lim, &v)) {
+		if (hex && p[0] == '0' && p[1] >= '0' && p[1] <= '9')
+			why = " (no leading 0: it once meant octal)";
 		goto bad;
-	if (hex && p[0] == '0' && p[1]) {
-		if (p[1] != 'x' && p[1] != 'X') {
-			if (p[1] >= '0' && p[1] <= '9')
-				why = " (no leading 0: it once meant octal)";
-			goto bad;
-		}
-		base = 16;
-		p += 2;
-		if (!*p)
-			goto bad;
-	}
-	for (; *p; p++) {
-		if (*p >= '0' && *p <= '9')
-			d = (unsigned long long)(*p - '0');
-		else if (base == 16 && *p >= 'a' && *p <= 'f')
-			d = (unsigned long long)(*p - 'a' + 10);
-		else if (base == 16 && *p >= 'A' && *p <= 'F')
-			d = (unsigned long long)(*p - 'A' + 10);
-		else
-			goto bad;
-		if (d > lim || v > (lim - d) / base)
-			goto bad;
-		v = v * base + d;
 	}
 	if (neg) {
 		/* v is at most -@min, so -v fits even for LLONG_MIN. */
@@ -430,7 +410,31 @@ __cold
 static int parse_options(int argc, char *argv[], struct gwp_cfg *cfg)
 {
 	#define ERR_WRAP "==============================================\n"
-	#define NR_OPTS ((sizeof(long_opts) / sizeof(long_opts[0])) - 1)
+	/*
+	 * A macro, not a function: it pastes the message between the
+	 * banners as one literal and jumps to this function's einval.
+	 */
+	#define OPT_FAIL(fmt, ...) do {					\
+		fprintf(stderr, ERR_WRAP "Error: " fmt "\n" ERR_WRAP,	\
+			##__VA_ARGS__);					\
+		goto einval;						\
+	} while (0)
+	/*
+	 * Macros, not functions: each holds a case label of the switch
+	 * below and jumps to einval on a bad value. Taking &cfg->fld keeps
+	 * the type check of opt_int()'s int * and opt_bool()'s bool *.
+	 */
+	#define OPT_INT_CASE(ch, lo, hi, fld)				\
+	case ch:							\
+		if (opt_int(c, optarg, lo, hi, &cfg->fld))		\
+			goto einval;					\
+		break
+	#define OPT_BOOL_CASE(ch, fld)					\
+	case ch:							\
+		if (opt_bool(c, optarg, &cfg->fld))			\
+			goto einval;					\
+		break
+	#define NR_OPTS (ARRAY_SIZE(long_opts) - 1)
 	char short_opts[(NR_OPTS * 2) + 1], *p;
 	size_t i;
 	long long v;
@@ -468,26 +472,11 @@ static int parse_options(int argc, char *argv[], struct gwp_cfg *cfg)
 		case 't':
 			cfg->target = optarg;
 			break;
-		case 'S':
-			if (opt_bool(c, optarg, &cfg->as_socks5))
-				goto einval;
-			break;
-		case 'H':
-			if (opt_bool(c, optarg, &cfg->as_http))
-				goto einval;
-			break;
-		case 'U':
-			if (opt_bool(c, optarg, &cfg->udp_associate))
-				goto einval;
-			break;
-		case 'Q':
-			if (opt_bool(c, optarg, &cfg->prefer_ipv6))
-				goto einval;
-			break;
-		case 'o':
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->protocol_timeout))
-				goto einval;
-			break;
+		OPT_BOOL_CASE('S', as_socks5);
+		OPT_BOOL_CASE('H', as_http);
+		OPT_BOOL_CASE('U', udp_associate);
+		OPT_BOOL_CASE('Q', prefer_ipv6);
+		OPT_INT_CASE('o', INT_MIN, INT_MAX, protocol_timeout);
 		case 'A':
 			cfg->auth_file = optarg;
 			break;
@@ -502,65 +491,30 @@ static int parse_options(int argc, char *argv[], struct gwp_cfg *cfg)
 			else if (!strcmp(optarg, "ipv6"))
 				cfg->outgoing_family = GWP_OUT_FAMILY_IPV6;
 			else
-				goto einval_outfam;
+				OPT_FAIL("--outgoing-family must be any, ipv4 or ipv6.");
 			break;
-		case OPT_BIND_IPV6_ONLY:
-			if (opt_bool(c, optarg, &cfg->bind_ipv6_only))
-				goto einval;
-			break;
+		OPT_BOOL_CASE(OPT_BIND_IPV6_ONLY, bind_ipv6_only);
 		case OPT_ACL_ALLOW_ALL:
 			cfg->acl_allow_all = true;
 			break;
-		case OPT_WATCH_FILES:
-			if (opt_bool(c, optarg, &cfg->watch_files))
-				goto einval;
-			break;
-		case 'L':
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->dns_cache_secs))
-				goto einval;
-			break;
-		case OPT_DNS_CACHE_MAX_ENTRIES:
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->dns_cache_max_entries))
-				goto einval;
-			break;
-		case 'w':
-			if (opt_int(c, optarg, 1, GWP_MAX_WORKERS, &cfg->nr_workers))
-				goto einval;
-			break;
-		case 'W':
-			if (opt_int(c, optarg, 0, GWP_MAX_WORKERS, &cfg->nr_dns_workers))
-				goto einval;
-			break;
-		case 'c':
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->connect_timeout))
-				goto einval;
-			break;
+		OPT_BOOL_CASE(OPT_WATCH_FILES, watch_files);
+		OPT_INT_CASE('L', INT_MIN, INT_MAX, dns_cache_secs);
+		OPT_INT_CASE(OPT_DNS_CACHE_MAX_ENTRIES, INT_MIN, INT_MAX,
+			     dns_cache_max_entries);
+		OPT_INT_CASE('w', 1, GWP_MAX_WORKERS, nr_workers);
+		OPT_INT_CASE('W', 0, GWP_MAX_WORKERS, nr_dns_workers);
+		OPT_INT_CASE('c', INT_MIN, INT_MAX, connect_timeout);
 		case OPT_IDLE_TIMEOUT:
 			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->idle_timeout))
 				goto einval;
 			if (cfg->idle_timeout < 0)
 				cfg->idle_timeout = 0;
 			break;
-		case OPT_MAX_CONNS_PER_IP:
-			if (opt_int(c, optarg, 0, INT_MAX, &cfg->max_conns_per_ip))
-				goto einval;
-			break;
-		case 'D':
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->connect_attempt_delay))
-				goto einval;
-			break;
-		case 'T':
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->target_buf_size))
-				goto einval;
-			break;
-		case 'C':
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->client_buf_size))
-				goto einval;
-			break;
-		case 'd':
-			if (opt_bool(c, optarg, &cfg->tcp_nodelay))
-				goto einval;
-			break;
+		OPT_INT_CASE(OPT_MAX_CONNS_PER_IP, 0, INT_MAX, max_conns_per_ip);
+		OPT_INT_CASE('D', INT_MIN, INT_MAX, connect_attempt_delay);
+		OPT_INT_CASE('T', INT_MIN, INT_MAX, target_buf_size);
+		OPT_INT_CASE('C', INT_MIN, INT_MAX, client_buf_size);
+		OPT_BOOL_CASE('d', tcp_nodelay);
 		case 'K':
 			/*
 			 * --tcp-quickack never did anything: no TCP_QUICKACK was
@@ -570,26 +524,11 @@ static int parse_options(int argc, char *argv[], struct gwp_cfg *cfg)
 			 */
 			fprintf(stderr, "Warning: --tcp-quickack has no effect and is ignored\n");
 			break;
-		case 'k':
-			if (opt_bool(c, optarg, &cfg->tcp_keepalive))
-				goto einval;
-			break;
-		case 'i':
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->tcp_keepidle))
-				goto einval;
-			break;
-		case 'l':
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->tcp_keepintvl))
-				goto einval;
-			break;
-		case 'g':
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->tcp_keepcnt))
-				goto einval;
-			break;
-		case 'm':
-			if (opt_int(c, optarg, INT_MIN, INT_MAX, &cfg->log_level))
-				goto einval;
-			break;
+		OPT_BOOL_CASE('k', tcp_keepalive);
+		OPT_INT_CASE('i', INT_MIN, INT_MAX, tcp_keepidle);
+		OPT_INT_CASE('l', INT_MIN, INT_MAX, tcp_keepintvl);
+		OPT_INT_CASE('g', INT_MIN, INT_MAX, tcp_keepcnt);
+		OPT_INT_CASE('m', INT_MIN, INT_MAX, log_level);
 		case 'f':
 			cfg->log_file = optarg;
 			break;
@@ -613,10 +552,7 @@ static int parse_options(int argc, char *argv[], struct gwp_cfg *cfg)
 		case 'I':
 			cfg->bind_iface = optarg;
 			break;
-		case 'R':
-			if (opt_bool(c, optarg, &cfg->as_transparent))
-				goto einval;
-			break;
+		OPT_BOOL_CASE('R', as_transparent);
 #ifdef CONFIG_HTTPS
 		case 'E':
 			cfg->tls_cert = optarg;
@@ -631,10 +567,7 @@ static int parse_options(int argc, char *argv[], struct gwp_cfg *cfg)
 		case 'j':
 			cfg->dns_servers = optarg;
 			break;
-		case 'r':
-			if (opt_bool(c, optarg, &cfg->use_raw_dns))
-				goto einval;
-			break;
+		OPT_BOOL_CASE('r', use_raw_dns);
 		default:
 			fprintf(stderr, "Unknown option: %c\n", c);
 			show_help(argv[0]);
@@ -643,15 +576,11 @@ static int parse_options(int argc, char *argv[], struct gwp_cfg *cfg)
 	}
 
 
-	if (cfg->use_raw_dns && ev_is_io_uring(cfg)) {
-		fprintf(stderr, ERR_WRAP "Error: The raw DNS feature is currently not supported with the io_uring event loop\n" ERR_WRAP);
-		goto einval;
-	}
+	if (cfg->use_raw_dns && ev_is_io_uring(cfg))
+		OPT_FAIL("The raw DNS feature is currently not supported with the io_uring event loop");
 
-	if (cfg->use_raw_dns && cfg->dns_cache_secs) {
-		fprintf(stderr, ERR_WRAP "Error: The -L/--dns-cache-secs option is not supported with the raw DNS feature\n" ERR_WRAP);
-		goto einval;
-	}
+	if (cfg->use_raw_dns && cfg->dns_cache_secs)
+		OPT_FAIL("The -L/--dns-cache-secs option is not supported with the raw DNS feature");
 
 	/*
 	 * The system resolver needs a thread to run a lookup on. --raw-dns
@@ -659,124 +588,110 @@ static int parse_options(int argc, char *argv[], struct gwp_cfg *cfg)
 	 * there (see gwp_ctx_init_dns()).
 	 */
 	if ((cfg->as_socks5 || cfg->as_http) && !cfg->use_raw_dns &&
-	    cfg->nr_dns_workers < 1) {
-		fprintf(stderr, ERR_WRAP "Error: -W/--nr-dns-workers must be at least 1 for SOCKS5 or HTTP with the system resolver.\n" ERR_WRAP);
-		goto einval;
-	}
+	    cfg->nr_dns_workers < 1)
+		OPT_FAIL("-W/--nr-dns-workers must be at least 1 for SOCKS5 or HTTP with the system resolver.");
 
 #ifdef CONFIG_HTTPS
-	if ((cfg->tls_cert != NULL) != (cfg->tls_key != NULL)) {
-		fprintf(stderr, ERR_WRAP "Error: --tls-cert and --tls-key must be provided together\n" ERR_WRAP);
-		goto einval;
-	}
+	if ((cfg->tls_cert != NULL) != (cfg->tls_key != NULL))
+		OPT_FAIL("--tls-cert and --tls-key must be provided together");
 
 	/*
 	 * The TLS listener detects a ClientHello in the SOCKS5 and HTTP paths
 	 * only. Elsewhere the certificate would do nothing but log that TLS is
 	 * on while the listener speaks cleartext.
 	 */
-	if (cfg->tls_cert && !cfg->as_socks5 && !cfg->as_http) {
-		fprintf(stderr, ERR_WRAP "Error: --tls-cert needs --as-socks5=1 or --as-http=1\n" ERR_WRAP);
-		goto einval;
-	}
+	if (cfg->tls_cert && !cfg->as_socks5 && !cfg->as_http)
+		OPT_FAIL("--tls-cert needs --as-socks5=1 or --as-http=1");
 #endif
 
-	if (cfg->as_transparent && (cfg->as_socks5 || cfg->as_http)) {
-		fprintf(stderr, ERR_WRAP "Error: --as-transparent cannot be combined with --as-socks5 or --as-http\n" ERR_WRAP);
-		goto einval;
-	}
+	if (cfg->as_transparent && (cfg->as_socks5 || cfg->as_http))
+		OPT_FAIL("--as-transparent cannot be combined with --as-socks5 or --as-http");
 
-	if (cfg->as_transparent && cfg->target) {
-		fprintf(stderr, ERR_WRAP "Error: --target must not be set with --as-transparent (the target comes from SO_ORIGINAL_DST)\n" ERR_WRAP);
-		goto einval;
-	}
+	if (cfg->as_transparent && cfg->target)
+		OPT_FAIL("--target must not be set with --as-transparent (the target comes from SO_ORIGINAL_DST)");
 
-	if (!cfg->as_socks5 && !cfg->as_http && !cfg->as_transparent && !cfg->target) {
-		fprintf(stderr, ERR_WRAP "Error: --target is required unless --as-socks5=1, --as-http=1 or --as-transparent=1\n" ERR_WRAP);
-		goto einval;
-	}
+	if (!cfg->as_socks5 && !cfg->as_http && !cfg->as_transparent && !cfg->target)
+		OPT_FAIL("--target is required unless --as-socks5=1, --as-http=1 or --as-transparent=1");
 
-	if (cfg->upstream_auth_file && !cfg->upstream_proxy) {
-		fprintf(stderr, ERR_WRAP "Error: --upstream-proxy-auth-file needs --upstream-proxy\n" ERR_WRAP);
-		goto einval;
-	}
+	if (cfg->upstream_auth_file && !cfg->upstream_proxy)
+		OPT_FAIL("--upstream-proxy-auth-file needs --upstream-proxy");
 
 	/*
 	 * The URL's scheme is checked once it is parsed (upstream_init_tls());
 	 * an ACL file may name https:// pool servers.
 	 */
 	if (cfg->upstream_ca_file && !cfg->upstream_proxy &&
-	    !(cfg->acl_file && *cfg->acl_file)) {
-		fprintf(stderr, ERR_WRAP "Error: --upstream-ca-file needs an https:// --upstream-proxy or an --acl-file\n" ERR_WRAP);
-		goto einval;
-	}
+	    !(cfg->acl_file && *cfg->acl_file))
+		OPT_FAIL("--upstream-ca-file needs an https:// --upstream-proxy or an --acl-file");
 
-	if (cfg->nr_workers <= 0) {
-		fprintf(stderr, ERR_WRAP "Error: --nr-workers must be at least 1.\n" ERR_WRAP);
-		goto einval;
-	}
+	if (cfg->nr_workers <= 0)
+		OPT_FAIL("--nr-workers must be at least 1.");
 
 	/*
 	 * --prefer-ipv6 asks for a family that --outgoing-family forbids. Take
 	 * it as a mistake rather than silently letting the hard restriction win
 	 * -- an operator who wrote both is describing two different intents.
 	 */
-	if (cfg->prefer_ipv6 && cfg->outgoing_family == GWP_OUT_FAMILY_IPV4) {
-		fprintf(stderr, ERR_WRAP "Error: --prefer-ipv6=1 contradicts --outgoing-family=ipv4.\n" ERR_WRAP);
-		goto einval;
-	}
+	if (cfg->prefer_ipv6 && cfg->outgoing_family == GWP_OUT_FAMILY_IPV4)
+		OPT_FAIL("--prefer-ipv6=1 contradicts --outgoing-family=ipv4.");
 
-	if (cfg->target_buf_size <= 1) {
-		fprintf(stderr, ERR_WRAP "Error: --target-buf-size must be greater than 1.\n" ERR_WRAP);
-		goto einval;
-	}
+	if (cfg->target_buf_size <= 1)
+		OPT_FAIL("--target-buf-size must be greater than 1.");
 
-	if (cfg->client_buf_size <= 1) {
-		fprintf(stderr, ERR_WRAP "Error: --client-buf-size must be greater than 1.\n" ERR_WRAP);
-		goto einval;
-	}
+	if (cfg->client_buf_size <= 1)
+		OPT_FAIL("--client-buf-size must be greater than 1.");
 
 	if (cfg->as_socks5 || cfg->as_http) {
-		if (cfg->client_buf_size < 256) {
-			fprintf(stderr, ERR_WRAP "Error: --client-buf-size must be at least 256 for SOCKS5 or HTTP.\n" ERR_WRAP);
-			goto einval;
-		}
+		if (cfg->client_buf_size < 256)
+			OPT_FAIL("--client-buf-size must be at least 256 for SOCKS5 or HTTP.");
 
-		if (cfg->target_buf_size < 256) {
-			fprintf(stderr, ERR_WRAP "Error: --target-buf-size must be at least 256 for SOCKS5 or HTTP.\n" ERR_WRAP);
-			goto einval;
-		}
+		if (cfg->target_buf_size < 256)
+			OPT_FAIL("--target-buf-size must be at least 256 for SOCKS5 or HTTP.");
 	}
 
 	/*
 	 * Each SOCKS5 message has to fit in client.buf as a whole, and the
 	 * proxy has no other way to read the rest of it.
 	 */
-	if (cfg->as_socks5 && cfg->client_buf_size < GWP_SOCKS5_MIN_CLIENT_BUF) {
-		fprintf(stderr, ERR_WRAP "Error: --client-buf-size must be at least %d for SOCKS5.\n" ERR_WRAP,
-			GWP_SOCKS5_MIN_CLIENT_BUF);
-		goto einval;
-	}
+	if (cfg->as_socks5 && cfg->client_buf_size < GWP_SOCKS5_MIN_CLIENT_BUF)
+		OPT_FAIL("--client-buf-size must be at least %d for SOCKS5.",
+			 GWP_SOCKS5_MIN_CLIENT_BUF);
 
-	if (cfg->upstream_proxy && cfg->target_buf_size < GWP_UPSTREAM_MIN_TARGET_BUF) {
-		fprintf(stderr, ERR_WRAP "Error: --target-buf-size must be at least %d with --upstream-proxy.\n" ERR_WRAP,
-			GWP_UPSTREAM_MIN_TARGET_BUF);
-		goto einval;
-	}
+	if (cfg->upstream_proxy && cfg->target_buf_size < GWP_UPSTREAM_MIN_TARGET_BUF)
+		OPT_FAIL("--target-buf-size must be at least %d with --upstream-proxy.",
+			 GWP_UPSTREAM_MIN_TARGET_BUF);
 
 	return 0;
-
-einval_outfam:
-	fprintf(stderr, ERR_WRAP "Error: --outgoing-family must be any, ipv4 or ipv6.\n" ERR_WRAP);
-	goto einval;
 
 einval:
 	fprintf(stderr, "\n");
 	show_help(argv[0]);
 	return -EINVAL;
+	#undef OPT_BOOL_CASE
+	#undef OPT_INT_CASE
+	#undef OPT_FAIL
+	#undef ERR_WRAP
 }
 
 #ifdef CONFIG_NEW_DNS_RESOLVER
+static void gwp_ctx_free_raw_dns(struct gwp_wrk *w)
+{
+	size_t i;
+
+	if (!w->dns)
+		return;
+
+	if (w->dns->resolvers) {
+		for (i = 0; i < w->dns->nr; i++)
+			gwp_dns_res_free(&w->dns->resolvers[i]);
+		free(w->dns->resolvers);
+		w->dns->resolvers = NULL;
+	}
+
+	free(w->dns);
+	w->dns = NULL;
+}
+
 static int gwp_ctx_init_raw_dns(struct gwp_wrk *w)
 {
 	struct gwp_ctx *ctx = w->ctx;
@@ -796,42 +711,21 @@ static int gwp_ctx_init_raw_dns(struct gwp_wrk *w)
 	w->dns->resolvers = calloc(w->dns->nr, sizeof(*w->dns->resolvers));
 	if (!w->dns->resolvers) {
 		r = -ENOMEM;
-		goto err_dns;
+		goto err;
 	}
 
 	r = gwp_dns_res_init(ctx, &w->dns->resolvers[0], ctx->cfg.dns_servers);
 	if (r < 0)
-		goto err_resolvers;
+		goto err;
 
 	pr_dbg(&ctx->lh, "Worker %u initialized raw DNS resolver: %s",
 		w->idx, ctx->cfg.dns_servers);
 	return 0;
 
-err_resolvers:
-	free(w->dns->resolvers);
-	w->dns->resolvers = NULL;
-err_dns:
-	free(w->dns);
-	w->dns = NULL;
+err:
+	/* A resolver whose init failed holds nothing: its free is a no-op. */
+	gwp_ctx_free_raw_dns(w);
 	return r;
-}
-
-static void gwp_ctx_free_raw_dns(struct gwp_wrk *w)
-{
-	size_t i;
-
-	if (!w->dns)
-		return;
-
-	if (w->dns->resolvers) {
-		for (i = 0; i < w->dns->nr; i++)
-			gwp_dns_res_free(&w->dns->resolvers[i]);
-		free(w->dns->resolvers);
-		w->dns->resolvers = NULL;
-	}
-
-	free(w->dns);
-	w->dns = NULL;
 }
 
 static int gwp_alloc_dns_packet(struct gwp_conn_pair *gcp)
@@ -908,8 +802,6 @@ static int gwp_raw_dns_resolve(struct gwp_wrk __unused *w,
 	return -ENOSYS;
 }
 #endif /* #ifdef CONFIG_NEW_DNS_RESOLVER */
-
-#define FULL_ADDRSTRLEN (INET6_ADDRSTRLEN + sizeof(":65535[]") - 1)
 
 /*
  * Never NULL: the result goes straight to "%s". An address that is not set
@@ -1037,7 +929,7 @@ static int gwp_ctx_init_thread_sock(struct gwp_wrk *w,
 			(ctx->ev_used == GWP_EV_EPOLL ? SOCK_NONBLOCK : 0);
 	struct gwp_cfg *cfg = &w->ctx->cfg;
 	socklen_t slen;
-	int fd, r, v;
+	int fd, r;
 
 	r = ba->sa.sa_family;
 	if (r == AF_INET) {
@@ -1055,9 +947,8 @@ static int gwp_ctx_init_thread_sock(struct gwp_wrk *w,
 		return fd;
 	}
 
-	v = 1;
-	__sys_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &v, sizeof(v));
-	__sys_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &v, sizeof(v));
+	setskopt_int(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+	setskopt_int(fd, SOL_SOCKET, SO_REUSEPORT, 1);
 
 	/*
 	 * The client-side TCP options. An accepted socket inherits
@@ -1248,6 +1139,7 @@ out_err:
 }
 
 static void free_conn(struct gwp_conn *conn);
+static void gwp_conn_pair_release(struct gwp_wrk *w, struct gwp_conn_pair *gcp);
 
 static void log_conn_pair_close(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
@@ -1295,15 +1187,6 @@ static void gwp_conn_pair_drop_dns(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
  * the end of the upstream's stream, and gets a reset. Before that, the client
  * may still be owed its failure reply, which a reset would throw away.
  */
-#ifdef CONFIG_HTTPS
-static void gwp_set_reset_on_close(int fd)
-{
-	static const struct linger l = { .l_onoff = 1, .l_linger = 0 };
-
-	__sys_setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
-}
-#endif
-
 void gwp_conn_pair_abort_attempts(const struct gwp_conn_pair __unused *gcp)
 {
 #ifdef CONFIG_HTTPS
@@ -1326,6 +1209,35 @@ bool gwp_conn_reset_passed(const struct gwp_conn_pair *gcp,
 		return false;
 	return c != &gcp->target || !gwp_http_fwd_active(gcp) ||
 	       gwp_http_fwd_res_state(gcp->http_conn) != GWP_HTTP_RES_FAILED;
+}
+
+bool gwp_conn_note_reset(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
+			 struct gwp_conn *c, int err, bool rx)
+{
+	if (!gcp->is_target_alive || c->tls)
+		return false;
+	if (err != -ECONNRESET && err != -EPIPE && err != -ETIMEDOUT)
+		return false;
+
+	if (rx)
+		c->rd_eof = true;
+	if (!c->rst) {
+		pr_dbg(&w->ctx->lh, "%s connection ended: %s (idx=%u, fd=%d)",
+			c == &gcp->client ? "Client" : "Target",
+			strerror(-err), gcp->idx, c->fd);
+		c->rst = true;
+	}
+	c->wr_shut = true;
+	return true;
+}
+
+void gwp_conn_mark_wr_shut(struct gwp_conn *c)
+{
+	c->wr_shut = true;
+#ifdef CONFIG_HTTPS
+	if (c->tls)
+		gwp_ssl_tx_close(c->tls);
+#endif
 }
 
 /* Whether the pair resets the target, or the client, as described above. */
@@ -1440,52 +1352,8 @@ static void gwp_ctx_free_thread_sock_pairs(struct gwp_wrk *w)
 		return;
 
 	for (i = 0; i < gcs->nr; i++) {
-		struct gwp_conn_pair *gcp = gcs->pairs[i];
-		if (!gcp)
-			continue;
-
-		log_conn_pair_close(w, gcp);
-		gwp_conn_pair_abort_target(gcp);
-		if (gcp->flags & GWP_CONN_FLAG_IPLIM)
-			gwp_ctx_iplim_put(w->ctx, &gcp->client_addr);
-		free_conn(&gcp->target);
-		free_conn(&gcp->client);
-		if (gcp->timer_fd >= 0)
-			__sys_close(gcp->timer_fd);
-		if (gcp->udp_fd >= 0)
-			__sys_close(gcp->udp_fd);
-		gwp_conn_close_attempts(gcp);
-		gwp_conn_pair_drop_dns(w, gcp);
-		free(gcp->udp_iou);	/* io_uring relay scratch, else NULL */
-		free(gcp->udp_peers);
-		free(gcp->udp_up);
-		free(gcp->udp_eg);
-		gwp_conn_set_upstream(w->ctx, gcp, NULL);
-
-		/*
-		 * s5_conn and http_conn share a union, so the protocol object
-		 * must be freed through the correct type; freeing an http_conn
-		 * as a SOCKS5 conn corrupts memory. Mirror gwp_free_conn_pair().
-		 */
-		switch (gcp->prot_type) {
-		case GWP_PROT_TYPE_SOCKS5:
-			gwp_socks5_conn_free(gcp->s5_conn);
-			break;
-		case GWP_PROT_TYPE_HTTP:
-			gwp_http_conn_free(gcp->http_conn);
-			break;
-		}
-
-#ifdef CONFIG_HTTPS
-		gwp_ssl_free(gcp->client.tls);
-		gwp_ssl_free(gcp->target.tls);
-#if defined(CONFIG_IO_URING)
-		free(gcp->tls_io);
-		free(gcp->up_tls_io);
-#endif
-#endif
-
-		free(gcp);
+		if (gcs->pairs[i])
+			gwp_conn_pair_release(w, gcs->pairs[i]);
 	}
 
 	free(gcs->pairs);
@@ -2255,14 +2123,6 @@ static int gwp_reload_drain(struct gwp_ctx *ctx, char *buf, unsigned *flags)
 #define GWP_RELOAD_QUIET_MS	100
 #define GWP_RELOAD_MAX_WAIT_MS	1000
 
-static uint64_t gwp_reload_now_ms(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
-}
-
 /*
  * A SIGHUP: the operator says the files are ready, so every configured file is
  * reloaded at once, with no wait for it to settle. Each failure is logged, even
@@ -2318,7 +2178,7 @@ static void *gwp_reload_thread(void *arg)
 	for (;;) {
 		uint64_t wake = pending && due < next_check ? due : next_check;
 
-		now = gwp_reload_now_ms();
+		now = gwp_mono_ms();
 		if (!watch)
 			timeout = -1;
 		else
@@ -2366,7 +2226,7 @@ static void *gwp_reload_thread(void *arg)
 				break;
 		}
 
-		now = gwp_reload_now_ms();
+		now = gwp_mono_ms();
 		if (now >= next_check) {
 			flags |= gwp_reload_check(ctx, now);
 			next_check = now + GWP_RELOAD_CHECK_MS;
@@ -2389,6 +2249,20 @@ static void *gwp_reload_thread(void *arg)
 	pr_err(&ctx->lh, "Reload thread stopped, the files are no longer reloaded: %s",
 	       strerror(-r));
 	return NULL;
+}
+
+/*
+ * Drop the file watch of gwp_ctx_init_watch(): the inotify instance and with
+ * it every watch descriptor, which are reset to -1.
+ */
+static void gwp_ctx_free_watch(struct gwp_ctx *ctx)
+{
+	size_t i;
+
+	gwp_close_fd(&ctx->ino_fd);
+	ctx->auth_wd = -1;
+	for (i = 0; i < ctx->nr_acl_files; i++)
+		ctx->acl_files[i].wd = -1;
 }
 
 /*
@@ -2446,11 +2320,7 @@ static int gwp_ctx_init_watch(struct gwp_ctx *ctx)
 	return 0;
 
 out_err:
-	__sys_close(ctx->ino_fd);
-	ctx->ino_fd = -1;
-	ctx->auth_wd = -1;
-	for (i = 0; i < ctx->nr_acl_files; i++)
-		ctx->acl_files[i].wd = -1;
+	gwp_ctx_free_watch(ctx);
 	return r;
 }
 
@@ -2460,8 +2330,6 @@ out_err:
  */
 static void gwp_ctx_free_reload(struct gwp_ctx *ctx)
 {
-	size_t i;
-
 	if (ctx->reload_running) {
 		eventfd_t one = 1;
 
@@ -2471,21 +2339,9 @@ static void gwp_ctx_free_reload(struct gwp_ctx *ctx)
 		pthread_join(ctx->reload_thread, NULL);
 		ctx->reload_running = false;
 	}
-	if (ctx->reload_efd >= 0) {
-		__sys_close(ctx->reload_efd);
-		ctx->reload_efd = -1;
-	}
-	if (ctx->hup_efd >= 0) {
-		__sys_close(ctx->hup_efd);
-		ctx->hup_efd = -1;
-	}
-	if (ctx->ino_fd >= 0) {
-		__sys_close(ctx->ino_fd);
-		ctx->ino_fd = -1;
-	}
-	ctx->auth_wd = -1;
-	for (i = 0; i < ctx->nr_acl_files; i++)
-		ctx->acl_files[i].wd = -1;
+	gwp_close_fd(&ctx->reload_efd);
+	gwp_close_fd(&ctx->hup_efd);
+	gwp_ctx_free_watch(ctx);
 }
 
 /*
@@ -2682,6 +2538,14 @@ static int acl_srv_make(void *arg, const char *url,
 static void acl_srv_put(void *arg, void *srv);
 static void acl_srv_member(void *arg, void *srv, struct gwp_up_member *m);
 
+/* Free the list of ACL files gwp_ctx_init_acl() builds, and reset it. */
+static void gwp_ctx_drop_acl_files(struct gwp_ctx *ctx)
+{
+	gwp_acl_files_free(ctx->acl_files, ctx->nr_acl_files);
+	ctx->acl_files = NULL;
+	ctx->nr_acl_files = 0;
+}
+
 static int gwp_ctx_init_acl(struct gwp_ctx *ctx)
 {
 	struct gwp_cfg *cfg = &ctx->cfg;
@@ -2750,9 +2614,7 @@ static int gwp_ctx_init_acl(struct gwp_ctx *ctx)
 	return 0;
 
 out_err:
-	gwp_acl_files_free(ctx->acl_files, ctx->nr_acl_files);
-	ctx->acl_files = NULL;
-	ctx->nr_acl_files = 0;
+	gwp_ctx_drop_acl_files(ctx);
 	return r;
 }
 
@@ -2774,9 +2636,7 @@ static void gwp_ctx_free_acl(struct gwp_ctx *ctx)
 		pr_dbg(&ctx->lh, "Upstream pool servers: all connection references dropped");
 	ctx->acl = NULL;
 	ctx->acl_watched = false;
-	gwp_acl_files_free(ctx->acl_files, ctx->nr_acl_files);
-	ctx->acl_files = NULL;
-	ctx->nr_acl_files = 0;
+	gwp_ctx_drop_acl_files(ctx);
 }
 
 /*
@@ -2847,23 +2707,11 @@ bool gwp_ctx_iplim_get(struct gwp_wrk *w, const struct gwp_sockaddr *addr)
 	return false;
 }
 
-/*
- * Whether a line limited by @l may be logged now. When it may, *@quiet is set
- * to the number left out since the last one, for the line to say; when not,
- * this one is counted among them.
- */
+/* gwp_log_limit_take() at the second of @w's clock, for a line @w logs. */
 bool gwp_wrk_log_limit(struct gwp_wrk *w, struct gwp_log_limit *l,
 		       uint32_t *quiet)
 {
-	if ((int32_t)(w->now - l->next) < 0) {
-		l->quiet++;
-		return false;
-	}
-
-	*quiet = l->quiet;
-	l->quiet = 0;
-	l->next = w->now + 1;
-	return true;
+	return gwp_log_limit_take(l, w->now, quiet);
 }
 
 /*
@@ -2880,11 +2728,8 @@ void gwp_wrk_acl_denied(struct gwp_wrk *w, const struct gwp_sockaddr *addr)
 	if (!gwp_wrk_log_limit(w, &w->acl_deny_log, &quiet))
 		return;
 
-	if (quiet)
-		pr_info(&ctx->lh, "ACL denied client %s (and %u more since the last such line)",
-			ip_to_str(addr), quiet);
-	else
-		pr_info(&ctx->lh, "ACL denied client %s", ip_to_str(addr));
+	pr_info_quiet(&ctx->lh, quiet, "ACL denied client %s",
+		      ip_to_str(addr));
 }
 
 /*
@@ -2903,12 +2748,39 @@ void gwp_wrk_no_orig_dst(struct gwp_wrk *w, const struct gwp_sockaddr *addr,
 	if (!gwp_wrk_log_limit(w, &w->no_orig_dst_log, &quiet))
 		return;
 
-	if (quiet)
-		pr_warn(&ctx->lh, "No original destination for %s: %s (not a redirected connection?) (and %u more since the last such line)",
-			ip_to_str(addr), why, quiet);
+	pr_warn_quiet(&ctx->lh, quiet,
+		      "No original destination for %s: %s (not a redirected connection?)",
+		      ip_to_str(addr), why);
+}
+
+/*
+ * Log that worker @w pauses accepting after accept failed with @e, once per
+ * pause: *@logged is the loop's own flag for that, which
+ * gwp_wrk_accept_resumed() clears. Both loops say it in the same words.
+ */
+__cold
+void gwp_wrk_accept_paused(struct gwp_wrk *w, int e, bool *logged)
+{
+	if (*logged)
+		return;
+	*logged = true;
+	if (e == -EMFILE || e == -ENFILE || e == -ENOMEM)
+		pr_warn(&w->ctx->lh,
+			"Too many open files, pausing accept (tidx=%u)",
+			w->idx);
 	else
-		pr_warn(&ctx->lh, "No original destination for %s: %s (not a redirected connection?)",
-			ip_to_str(addr), why);
+		pr_warn(&w->ctx->lh,
+			"Failed to accept new connection: %s, pausing accept (tidx=%u)",
+			strerror(-e), w->idx);
+}
+
+/* An accept worked again after a pause gwp_wrk_accept_paused() logged. */
+__cold
+void gwp_wrk_accept_resumed(struct gwp_wrk *w, bool *logged)
+{
+	*logged = false;
+	pr_info(&w->ctx->lh, "Resumed accepting new connections (tidx=%u)",
+		w->idx);
 }
 
 /* Uncount a client gwp_ctx_iplim_get() admitted. */
@@ -2927,39 +2799,50 @@ void gwp_ctx_iplim_put(struct gwp_ctx *ctx, const struct gwp_sockaddr *addr)
  * domain is known), it is allowed here; domain-based rules are applied
  * separately once wired in.
  */
-/* Host-order port of a sockaddr, regardless of family. */
-static uint16_t sa_port_h(const struct gwp_sockaddr *s)
-{
-	return ntohs(s->sa.sa_family == AF_INET ? s->i4.sin_port
-						: s->i6.sin6_port);
-}
-
 static int upstream_dst_from_sockaddr(const struct gwp_sockaddr *sa,
 				      struct gwp_socks5_addr *out);
 static int upstream_target_init(struct gwp_ctx *ctx);
-static int parse_port(const char *s, uint16_t *port);
 
 /*
  * Fill the inputs of an OUTPUT request for @target (NULL when only a domain is
- * known) from @client, with the optional requested @domain / @user. Only the
- * inputs: gwp_acl_eval_output() resets the output flags itself, and the
- * output payloads are only read behind those flags, so zeroing the whole
+ * known) from @client, with the optional requested @domain / @user. The
+ * destination port is @target's, or @dport (host order) without one. @memo
+ * (may be NULL) carries the -m domain/-m user results between evaluations.
+ * Only the inputs: gwp_acl_eval_output() resets the output flags itself, and
+ * the output payloads are only read behind those flags, so zeroing the whole
  * request first would be done twice.
  */
 static void acl_out_req(struct gwp_acl_req *req,
 			const struct gwp_sockaddr *client,
-			const struct gwp_sockaddr *target,
+			const struct gwp_sockaddr *target, uint16_t dport,
 			const char *domain, const char *user,
-			enum gwp_acl_proto proto)
+			struct gwp_acl_memo *memo, enum gwp_acl_proto proto)
 {
-	req->memo = NULL;
+	req->memo = memo;
 	req->client = client;
 	req->target = target;
 	req->domain = domain;
 	req->user = user;
 	req->proto = proto;
-	req->dport = target ? sa_port_h(target) : 0;
-	req->sport = client ? sa_port_h(client) : 0;
+	req->dport = target ? gwp_sockaddr_port_h(target) : dport;
+	req->sport = client ? gwp_sockaddr_port_h(client) : 0;
+}
+
+/*
+ * The -j MARK and -j BIND an evaluated OUTPUT request @req matched, into
+ * *@so for the socket or datagram that follows; the rest of *@so is zeroed.
+ * req->mark is only valid with req->mark_set.
+ */
+static inline void acl_req_sockopt(const struct gwp_acl_req *req,
+				   struct gwp_conn_sockopt *so)
+{
+	memset(so, 0, sizeof(*so));
+	if (req->mark_set) {
+		so->mark_set = true;
+		so->mark = req->mark;
+	}
+	if (req->bind.set)
+		so->bind = req->bind;
 }
 
 /*
@@ -3001,10 +2884,8 @@ static enum gwp_acl_verdict acl_out(struct gwp_ctx *ctx,
 	if (!have_ip && !domain)
 		return GWP_ACL_ACCEPT;
 
-	acl_out_req(&req, client, have_ip ? target : NULL, domain, user, proto);
-	if (!have_ip)
-		req.dport = dport;
-	req.memo = memo;
+	acl_out_req(&req, client, have_ip ? target : NULL, dport, domain, user,
+		    memo, proto);
 	v = gwp_acl_eval_output(ctx->acl, &req);
 	/* The -j UPSTREAM choice is not used yet; give its pool back. */
 	gwp_acl_req_release(&req);
@@ -3033,12 +2914,8 @@ static enum gwp_acl_verdict acl_out(struct gwp_ctx *ctx,
 		*dnat_port_out = req.dnat_port;
 	}
 	/* Surface composable -j MARK / -j BIND to the socket-creation path. */
-	if (so_out && req.mark_set) {
-		so_out->mark_set = true;
-		so_out->mark = req.mark;
-	}
-	if (so_out && req.bind.set)
-		so_out->bind = req.bind;
+	if (so_out)
+		acl_req_sockopt(&req, so_out);
 	return v;
 }
 
@@ -3088,21 +2965,14 @@ static bool udp_target_allowed(struct gwp_ctx *ctx, struct gwp_conn_pair *gcp,
 	    gwp_sockaddr_eq(&c->dst, target))
 		return c->ok;
 
-	acl_out_req(&req, &gcp->udp_peer, target, NULL, gcp_req_user(gcp),
-		    GWP_ACL_PROTO_UDP);
+	acl_out_req(&req, &gcp->udp_peer, target, 0, NULL, gcp_req_user(gcp),
+		    NULL, GWP_ACL_PROTO_UDP);
 	ok = gwp_acl_eval_output(ctx->acl, &req) == GWP_ACL_ACCEPT;
 	/* UDP is relayed direct: -j UPSTREAM does not apply to it. */
 	gwp_acl_req_release(&req);
 
-	if (gcp->udp_eg) {
-		struct gwp_conn_sockopt *so = &gcp->udp_eg->so;
-
-		memset(so, 0, sizeof(*so));
-		so->mark_set = req.mark_set;
-		so->mark = req.mark;
-		if (req.bind.set)
-			so->bind = req.bind;
-	}
+	if (gcp->udp_eg)
+		acl_req_sockopt(&req, &gcp->udp_eg->so);
 	c->valid = req.cacheable;
 	c->gen = req.gen;
 	c->dst = *target;
@@ -3256,6 +3126,20 @@ static const char *up_ms_str(uint32_t ms, char *buf, size_t size)
 }
 
 /*
+ * Log that the upstream @name was ejected under the health settings @h.
+ * @suffix ends the line: "" or a note on whose settings those are.
+ */
+static void up_log_ejected(struct gwp_ctx *ctx, const char *name,
+			   const struct gwp_up_health *h, const char *suffix)
+{
+	char e[24], w[24];
+
+	pr_warn(&ctx->lh, "Upstream %s ejected for %s after %u failures in %s%s",
+		name, up_ms_str(h->eject_ms, e, sizeof(e)), h->max_fails,
+		up_ms_str(h->window_ms, w, sizeof(w)), suffix);
+}
+
+/*
  * Log that @up, the @idx-th server of @pool (or the default), is back, and
  * on what slow start.
  */
@@ -3322,11 +3206,8 @@ static uint32_t pool_pick_random(void __unused *arg)
 		struct timespec ts;
 		uint32_t seed = 0;
 
-#ifdef CONFIG_HAVE_GETRANDOM
-		if (getrandom(&seed, sizeof(seed), GRND_NONBLOCK) !=
-		    (ssize_t)sizeof(seed))
+		if (!gwp_getrandom(&seed, sizeof(seed), GRND_NONBLOCK))
 			seed = 0;
-#endif
 		if (!seed) {
 			clock_gettime(CLOCK_MONOTONIC, &ts);
 			seed = (uint32_t)ts.tv_nsec ^ (uint32_t)ts.tv_sec;
@@ -3471,11 +3352,8 @@ static int conn_pick_upstream(struct gwp_ctx *ctx, struct gwp_conn_pair *gcp,
 	if (!ctx->acl)
 		return 0;
 
-	acl_out_req(&req, &gcp->client_addr, lit, domain, gcp_req_user(gcp),
-		    GWP_ACL_PROTO_TCP);
-	if (!lit)
-		req.dport = port;
-	req.memo = NULL;
+	acl_out_req(&req, &gcp->client_addr, lit, port, domain,
+		    gcp_req_user(gcp), NULL, GWP_ACL_PROTO_TCP);
 	req.no_target = !domain && !lit;
 	switch (gwp_acl_eval_upstream(ctx->acl, &req)) {
 	case GWP_ACL_UPSTREAM_POOL:
@@ -3554,7 +3432,7 @@ bool gwp_ctx_acl_target_allowed(struct gwp_ctx *ctx, struct gwp_conn_pair *gcp)
 					       NULL, ntohs(ctx->target_name.port));
 		else
 			r = conn_pick_upstream(ctx, gcp, NULL, &gcp->target_addr,
-					       sa_port_h(&gcp->target_addr));
+				gwp_sockaddr_port_h(&gcp->target_addr));
 		if (unlikely(r))
 			return false;
 	}
@@ -3641,7 +3519,7 @@ bool gwp_ctx_acl_client_allowed(struct gwp_ctx *ctx,
 	memset(&req, 0, sizeof(req));
 	req.client = client;
 	req.proto = proto;
-	req.sport = sa_port_h(client);
+	req.sport = gwp_sockaddr_port_h(client);
 	return gwp_acl_eval_input(ctx->acl, &req) == GWP_ACL_ACCEPT;
 }
 
@@ -3781,7 +3659,7 @@ static int gwp_ctx_parse_ev(struct gwp_ctx *ctx)
 	if (!strcmp(ev, "epoll")) {
 		ctx->ev_used = GWP_EV_EPOLL;
 		pr_dbg(&ctx->lh, "Using event loop: epoll");
-	} else if (!strcmp(ev, "io_uring") || !strcmp(ev, "iou")) {
+	} else if (ev_is_io_uring(&ctx->cfg)) {
 		ctx->ev_used = GWP_EV_IO_URING;
 		pr_dbg(&ctx->lh, "Using event loop: io_uring");
 	} else {
@@ -3840,53 +3718,47 @@ static void gwp_ctx_free_prot(struct gwp_ctx *ctx)
 
 /*
  * Is the host of @up, as its URL names it, worth resolving? An address literal
- * is (gwp_upstream_url_host() has set @host_is_ip), and so is a DNS name:
- * labels of 1 to 63 letters, digits, '-' and '_', none at either end of a
- * label with a '-', and one trailing dot, which is dropped. A name of digits
- * and dots only is an IPv4 address in one of the forms inet_aton() takes
- * ("127.1" too, which resolved before this check), and is then rewritten
- * in the usual dotted form; one that does not parse, such as "999.999.1.1",
- * is refused, where a resolver would look it up as a name.
+ * is (gwp_upstream_url_host() has set @host_is_ip), and so is what
+ * gwp_upstream_name_ok() takes; an IPv4 address in another form than the
+ * usual dotted one ("127.1") is then rewritten in that form.
  */
 static bool upstream_host_ok(struct gwp_upstream *up)
 {
-	char c, prev = '.', *host = up->host;
-	size_t n = strlen(host), label = 0, i;
 	struct in_addr a4;
+	bool is_v4;
 
 	if (up->host_is_ip)
 		return true;
-	if (n > 1 && host[n - 1] == '.')
-		host[--n] = '\0';
-	if (!n || n > 253)
+	if (!gwp_upstream_name_ok(up->host, &a4, &is_v4))
 		return false;
-
-	if (strspn(host, "0123456789.") == n) {
-		if (!inet_aton(host, &a4) ||
-		    !inet_ntop(AF_INET, &a4, host, sizeof(up->host)))
+	if (is_v4) {
+		if (!inet_ntop(AF_INET, &a4, up->host, sizeof(up->host)))
 			return false;
 		up->host_is_ip = true;
-		return true;
 	}
+	return true;
+}
 
-	for (i = 0; (c = host[i]); i++) {
-		if (c == '.') {
-			if (!label || prev == '-')
-				return false;
-			label = 0;
-		} else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			   (c >= '0' && c <= '9') || c == '_' ||
-			   (c == '-' && label)) {
-			label++;
-		} else {
-			return false;
-		}
-		if (label > 63)
-			return false;
-		prev = c;
-	}
+/*
+ * Give @up the user name of @ul bytes at @user and the password of @pl bytes
+ * at @pass, as an upstream URL or auth file has them: -EINVAL, and @up left
+ * alone, when the user name is empty or either is too long for SOCKS5.
+ */
+static int upstream_set_auth(struct gwp_upstream *up, const char *user,
+			     size_t ul, const char *pass, size_t pl)
+{
+	if (ul == 0 || ul > GWP_UPSTREAM_CRED_MAX || pl > GWP_UPSTREAM_CRED_MAX)
+		return -EINVAL;
 
-	return label && prev != '-';
+	up->has_auth = true;
+	up->ulen = (uint8_t)ul;
+	up->plen = (uint8_t)pl;
+	memcpy(up->user, user, ul);
+	up->user[ul] = '\0';
+	if (pl)
+		memcpy(up->pass, pass, pl);
+	up->pass[pl] = '\0';
+	return 0;
 }
 
 /*
@@ -3904,70 +3776,30 @@ static bool upstream_host_ok(struct gwp_upstream *up)
 __cold
 int gwp_parse_upstream(const char *url, struct gwp_upstream *up)
 {
-	char buf[512], *at, *host;
-	const char *rest;
-	uint16_t def_port;
-	bool has_port;
-	size_t n;
+	const struct gwp_upstream_scheme *sc;
+	const char *rest, *at, *host;
+	size_t n, ul, pl;
 
 	memset(up, 0, sizeof(*up));
 
-	if (!strncmp(url, "socks5h://", 10)) {
-		up->type = GWP_UPSTREAM_SOCKS5;
-		up->remote_dns = true;
-		rest = url + 10;
-		def_port = 1080;
-	} else if (!strncmp(url, "socks5://", 9)) {
-		up->type = GWP_UPSTREAM_SOCKS5;
-		up->remote_dns = false;
-		rest = url + 9;
-		def_port = 1080;
-	} else if (!strncmp(url, "https://", 8)) {
-		up->type = GWP_UPSTREAM_HTTP;
-		up->use_tls = true;
-		up->remote_dns = true;	/* the HTTP proxy resolves the CONNECT host */
-		rest = url + 8;
-		def_port = 8080;
-	} else if (!strncmp(url, "http://", 7)) {
-		up->type = GWP_UPSTREAM_HTTP;
-		up->remote_dns = true;
-		rest = url + 7;
-		def_port = 8080;
-	} else {
+	sc = gwp_upstream_scheme(url, &rest);
+	if (!sc)
 		return -EINVAL;
-	}
+	up->type = sc->type;
+	up->remote_dns = sc->remote_dns;
+	up->use_tls = sc->use_tls;
 
 	n = strlen(rest);
-	if (n == 0 || n >= sizeof(buf))
+	if (n == 0 || n >= GWP_UPSTREAM_REST_MAX)
 		return -EINVAL;
-	memcpy(buf, rest, n + 1);
 
-	/* Optional "user:pass@" credentials; split at the last '@'. */
-	at = strrchr(buf, '@');
-	if (at) {
-		char *creds = buf, *pass;
-		size_t ul, pl;
-
-		*at = '\0';
-		host = at + 1;
-
-		pass = strchr(creds, ':');
-		if (pass)
-			*pass++ = '\0';
-
-		ul = strlen(creds);
-		pl = pass ? strlen(pass) : 0;
-		if (ul == 0 || ul > 255 || pl > 255)
+	/* Optional "user:pass@" credentials. */
+	if (gwp_upstream_split_creds(rest, &at, &ul, &pl)) {
+		if (upstream_set_auth(up, rest, ul, rest + ul + 1, pl))
 			return -EINVAL;
-
-		up->has_auth = true;
-		up->ulen = (uint8_t)ul;
-		up->plen = (uint8_t)pl;
-		memcpy(up->user, creds, ul + 1);
-		if (pass)
-			memcpy(up->pass, pass, pl + 1);
+		host = at + 1;
 	} else {
-		host = buf;
+		host = rest;
 	}
 
 	if (gwp_upstream_url_host(host, up->host, sizeof(up->host),
@@ -3975,19 +3807,7 @@ int gwp_parse_upstream(const char *url, struct gwp_upstream *up)
 	    !upstream_host_ok(up))
 		return -EINVAL;
 
-	/*
-	 * convert_str_to_ssaddr() ignores an explicit port in the string when
-	 * a non-zero default_port is passed, so only pass the default when the
-	 * host has no port of its own.
-	 */
-	if (host[0] == '[') {
-		char *rb = strchr(host, ']');
-		has_port = rb && rb[1] == ':';
-	} else {
-		has_port = strchr(host, ':') != NULL;
-	}
-
-	if (convert_str_to_ssaddr(host, &up->addr, has_port ? 0 : def_port))
+	if (convert_str_to_ssaddr(host, &up->addr, sc->def_port))
 		return up->host_is_ip ? -EINVAL : -EHOSTUNREACH;
 	return 0;
 }
@@ -4005,7 +3825,7 @@ __cold
 static int upstream_read_auth(const char *path, struct gwp_upstream *up)
 {
 	/* "user:pass", CRLF, and one byte more to tell an overlong line. */
-	char buf[255 + 1 + 255 + 3], *line_end, *colon;
+	char buf[GWP_UPSTREAM_CRED_MAX * 2 + 1 + 3], *line_end, *colon;
 	size_t n = 0, len, ul, pl;
 	ssize_t rd;
 	int fd, r = -EINVAL;
@@ -4039,22 +3859,29 @@ static int upstream_read_auth(const char *path, struct gwp_upstream *up)
 	colon = memchr(buf, ':', len);
 	ul = colon ? (size_t)(colon - buf) : len;
 	pl = colon ? len - ul - 1 : 0;
-	if (ul == 0 || ul > 255 || pl > 255)
-		goto out;
-
-	up->has_auth = true;
-	up->ulen = (uint8_t)ul;
-	up->plen = (uint8_t)pl;
-	memcpy(up->user, buf, ul);
-	up->user[ul] = '\0';
-	if (pl)
-		memcpy(up->pass, colon + 1, pl);
-	up->pass[pl] = '\0';
-	r = 0;
+	r = upstream_set_auth(up, buf, ul, colon ? colon + 1 : NULL, pl);
 out:
 	explicit_bzero(buf, sizeof(buf));
 	close(fd);
 	return r;
+}
+
+/*
+ * Append to the control buffer @buf, at offset @off, a control message of
+ * @level and @type carrying the @len bytes at @data, and return the offset
+ * past it. The caller has zeroed @buf, so the padding stays zero, and made
+ * it big enough.
+ */
+static inline size_t gwp_cmsg_put(unsigned char *buf, size_t off, int level,
+				  int type, const void *data, size_t len)
+{
+	struct cmsghdr *cm = (struct cmsghdr *)(void *)(buf + off);
+
+	cm->cmsg_level = level;
+	cm->cmsg_type = type;
+	cm->cmsg_len = CMSG_LEN(len);
+	memcpy(CMSG_DATA(cm), data, len);
+	return off + CMSG_SPACE(len);
 }
 
 /*
@@ -4074,9 +3901,9 @@ static void gwp_ctx_init_udp_mark(struct gwp_ctx *ctx)
 	union gwp_udp_cmsg cb;
 	struct gwp_sockaddr dst;
 	struct in_pktinfo pi;
-	struct cmsghdr *cm;
 	struct msghdr mh;
 	struct iovec iov;
+	size_t clen;
 	ssize_t r;
 	int fd;
 
@@ -4086,18 +3913,12 @@ static void gwp_ctx_init_udp_mark(struct gwp_ctx *ctx)
 		return;
 
 	memset(&cb, 0, sizeof(cb));
-	cm = (struct cmsghdr *)(void *)cb.b;
-	cm->cmsg_level = SOL_SOCKET;
-	cm->cmsg_type = SO_MARK;
-	cm->cmsg_len = CMSG_LEN(sizeof(ctx->cfg.mark));
-	memcpy(CMSG_DATA(cm), &ctx->cfg.mark, sizeof(ctx->cfg.mark));
-	cm = (struct cmsghdr *)(void *)(cb.b + CMSG_SPACE(sizeof(ctx->cfg.mark)));
+	clen = gwp_cmsg_put(cb.b, 0, SOL_SOCKET, SO_MARK, &ctx->cfg.mark,
+			    sizeof(ctx->cfg.mark));
 	memset(&pi, 0, sizeof(pi));
 	pi.ipi_ifindex = INT_MAX;
-	cm->cmsg_level = IPPROTO_IP;
-	cm->cmsg_type = IP_PKTINFO;
-	cm->cmsg_len = CMSG_LEN(sizeof(pi));
-	memcpy(CMSG_DATA(cm), &pi, sizeof(pi));
+	clen = gwp_cmsg_put(cb.b, clen, IPPROTO_IP, IP_PKTINFO, &pi,
+			    sizeof(pi));
 
 	memset(&dst, 0, sizeof(dst));
 	dst.i4.sin_family = AF_INET;
@@ -4111,8 +3932,7 @@ static void gwp_ctx_init_udp_mark(struct gwp_ctx *ctx)
 	mh.msg_iov = &iov;
 	mh.msg_iovlen = 1;
 	mh.msg_control = cb.b;
-	mh.msg_controllen = CMSG_SPACE(sizeof(ctx->cfg.mark)) +
-			    CMSG_SPACE(sizeof(pi));
+	mh.msg_controllen = clen;
 	r = __sys_sendmsg(fd, &mh, MSG_NOSIGNAL);
 	__sys_close(fd);
 	if (r >= 0 || r == -ENODEV)
@@ -4431,6 +4251,19 @@ static int upstream_attach_state(struct gwp_ctx *ctx, struct gwp_upstream *up,
 }
 
 /*
+ * Free the server @up with its state entry and health, either of which may
+ * be NULL (a server that failed to be made). The struct holds the upstream's
+ * password, so it is wiped before it goes back to the allocator.
+ */
+static void upstream_free(struct gwp_upstream *up)
+{
+	gwp_up_health_put(up->health);
+	gwp_up_state_put(up->state);
+	explicit_bzero(up, sizeof(*up));
+	free(up);
+}
+
+/*
  * --upstream-proxy and --upstream-proxy-auth-file: build the default upstream
  * pool, of the one server they name. The pool owns that server's first
  * reference; every connection through it takes one more.
@@ -4529,8 +4362,7 @@ static int gwp_ctx_init_upstream(struct gwp_ctx *ctx)
 
 out_free:
 	upstream_free_tls(ctx);
-	explicit_bzero(up, sizeof(*up));
-	free(up);
+	upstream_free(up);
 	free(pool->srv);
 	pool->srv = NULL;
 	return r;
@@ -4588,10 +4420,7 @@ void gwp_upstream_put(struct gwp_upstream *up)
 	if (atomic_fetch_sub_explicit(&up->refcnt, 1, memory_order_acq_rel) != 1)
 		return;
 	live = up->live;
-	gwp_up_health_put(up->health);
-	gwp_up_state_put(up->state);
-	explicit_bzero(up, sizeof(*up));
-	free(up);
+	upstream_free(up);
 	if (live)
 		atomic_fetch_sub_explicit(live, 1, memory_order_release);
 }
@@ -4634,16 +4463,14 @@ static int acl_srv_make(void *arg, const char *url,
 		r = upstream_acl_srv_tls(ctx, up, why, size);
 	}
 	if (r) {
-		explicit_bzero(up, sizeof(*up));
-		free(up);
+		upstream_free(up);
 		return r;
 	}
 
 	r = upstream_attach_state(ctx, up, opts);
 	if (r) {
 		snprintf(why, size, "out of memory");
-		explicit_bzero(up, sizeof(*up));
-		free(up);
+		upstream_free(up);
 		return r;
 	}
 	/*
@@ -4771,12 +4598,9 @@ struct up_fail_env {
 static void up_ejected_other(void *arg, const struct gwp_up_health *h)
 {
 	struct up_fail_env *env = arg;
-	struct gwp_upstream *up = env->up;
-	char e[24], w[24];
 
-	pr_warn(&env->ctx->lh, "Upstream %s ejected for %s after %u failures in %s, in the pools that list it with these settings",
-		ip_to_str(&up->addr), up_ms_str(h->eject_ms, e, sizeof(e)),
-		h->max_fails, up_ms_str(h->window_ms, w, sizeof(w)));
+	up_log_ejected(env->ctx, ip_to_str(&env->up->addr), h,
+		       ", in the pools that list it with these settings");
 }
 
 /*
@@ -4879,19 +4703,16 @@ bool gwp_conn_upstream_failed(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	if (cls == GWP_UPSTREAM_FAIL_UPSTREAM) {
 		struct up_fail_env env = { .ctx = w->ctx, .up = up };
 		uint64_t now = gwp_now_ms();
-		char desc[320], e[24], wd[24];
+		char desc[320];
 
 		/* An ejection that ran out is ended (and logged) first. */
 		up_ejected(w->ctx, gcp->up_pool, gcp->up_srv, up, &now);
 		if (gwp_up_state_fail(up->state, up->health, (uint32_t)now,
 				      up_ejected_other, &env))
-			pr_warn(&w->ctx->lh, "Upstream %s ejected for %s after %u failures in %s",
-				up_desc(gcp->up_pool, gcp->up_srv, up, desc,
-					sizeof(desc)),
-				up_ms_str(up->health->eject_ms, e, sizeof(e)),
-				up->health->max_fails,
-				up_ms_str(up->health->window_ms, wd,
-					  sizeof(wd)));
+			up_log_ejected(w->ctx,
+				       up_desc(gcp->up_pool, gcp->up_srv, up,
+					       desc, sizeof(desc)),
+				       up->health, "");
 	}
 
 	if ((cls != GWP_UPSTREAM_FAIL_UPSTREAM && !udp_refused) || !may_retry ||
@@ -5004,8 +4825,8 @@ static int gwp_ctx_init(struct gwp_ctx *ctx)
 		int tfd = __sys_socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 
 		if (tfd >= 0) {
-			r = __sys_setsockopt(tfd, SOL_SOCKET, SO_MARK,
-					     &ctx->cfg.mark, sizeof(ctx->cfg.mark));
+			r = setskopt_int(tfd, SOL_SOCKET, SO_MARK,
+					 (int)ctx->cfg.mark);
 			__sys_close(tfd);
 			if (r) {
 				pr_err(&ctx->lh, "Cannot set --mark=%u (SO_MARK): %s (CAP_NET_ADMIN or CAP_NET_RAW required)",
@@ -5145,19 +4966,13 @@ static int expand_conn_slot(struct gwp_wrk *w)
 {
 	struct gwp_conn_slot *gcs = &w->conn_slot;
 	struct gwp_ctx *ctx = w->ctx;
+	int r;
 
-	if (gcs->nr >= gcs->cap) {
-		uint32_t new_cap = gcs->cap ? gcs->cap * 2 : 16;
-		struct gwp_conn_pair **new_pairs;
-
-		new_pairs = realloc(gcs->pairs, new_cap * sizeof(*new_pairs));
-		if (!new_pairs)
-			return -ENOMEM;
-
-		gcs->pairs = new_pairs;
-		gcs->cap = new_cap;
+	r = GWP_GROW_ARRAY(gcs->pairs, gcs->nr, gcs->cap, 16);
+	if (r < 0)
+		return -ENOMEM;
+	if (r)
 		pr_dbg(&ctx->lh, "Increased connection slot capacity to %u", gcs->cap);
-	}
 
 	return 0;
 }
@@ -5261,35 +5076,32 @@ static int shrink_conn_slot(struct gwp_wrk *w)
 	return 0;
 }
 
-__hot
-int gwp_free_conn_pair(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
+/*
+ * Close and free everything connection pair @gcp holds, and @gcp itself. Its
+ * slot is the caller's: gwp_free_conn_pair() takes the pair out of it, and
+ * at shutdown gwp_ctx_free_thread_sock_pairs() drops the whole array.
+ */
+static void gwp_conn_pair_release(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
-	struct gwp_conn_slot *gcs = &w->conn_slot;
-	struct gwp_conn_pair *tmp;
-	uint32_t i = gcp->idx;
-
-	tmp = gcs->pairs[i];
-	assert(tmp == gcp);
-	if (unlikely(tmp != gcp))
-		return -EINVAL;
-
 	log_conn_pair_close(w, gcp);
 	gwp_conn_pair_abort_target(gcp);
 
 	/*
-	 * Every way a client goes away ends here (or, at shutdown, in
-	 * gwp_ctx_free_thread_sock_pairs()), so the count cannot leak.
+	 * Every way a client goes away ends here (from gwp_free_conn_pair()
+	 * or, at shutdown, gwp_ctx_free_thread_sock_pairs()), so the count
+	 * cannot leak.
 	 */
 	if (gcp->flags & GWP_CONN_FLAG_IPLIM)
 		gwp_ctx_iplim_put(w->ctx, &gcp->client_addr);
 
+	/*
+	 * The io_uring loop closes the fds itself, once the pair is gone. It
+	 * sets the flag just before it frees the pair, so a pair still in a
+	 * slot at shutdown never has it; it is tested after the log and the
+	 * aborts above, which want the real fds.
+	 */
 	if (gcp->flags & GWP_CONN_FLAG_NO_CLOSE_FD)
 		gcp->target.fd = gcp->client.fd = gcp->timer_fd = gcp->udp_fd = -1;
-
-	tmp = gcs->pairs[--gcs->nr];
-	gcs->pairs[gcs->nr] = NULL;
-	gcs->pairs[i] = tmp;
-	tmp->idx = i;
 
 	free_conn(&gcp->target);
 	free_conn(&gcp->client);
@@ -5299,6 +5111,11 @@ int gwp_free_conn_pair(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	if (gcp->udp_fd >= 0)
 		__sys_close(gcp->udp_fd);
 	gwp_conn_close_attempts(gcp);
+	/*
+	 * The io_uring relay scratch, else NULL. Its loop frees it before
+	 * gwp_free_conn_pair(), once no SQE uses it; at shutdown it is here.
+	 */
+	free(gcp->udp_iou);
 	free(gcp->udp_peers);
 	free(gcp->udp_up);
 	free(gcp->udp_eg);
@@ -5306,6 +5123,11 @@ int gwp_free_conn_pair(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 
 	gwp_conn_pair_drop_dns(w, gcp);
 
+	/*
+	 * s5_conn and http_conn share a union, so the protocol object must be
+	 * freed through the correct type; freeing an http_conn as a SOCKS5
+	 * conn corrupts memory.
+	 */
 	switch (gcp->prot_type) {
 	case GWP_PROT_TYPE_SOCKS5:
 		gwp_socks5_conn_free(gcp->s5_conn);
@@ -5325,6 +5147,31 @@ int gwp_free_conn_pair(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 #endif
 
 	free(gcp);
+}
+
+__hot
+int gwp_free_conn_pair(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
+{
+	struct gwp_conn_slot *gcs = &w->conn_slot;
+	struct gwp_conn_pair *tmp;
+	uint32_t i = gcp->idx;
+
+	tmp = gcs->pairs[i];
+	assert(tmp == gcp);
+	if (unlikely(tmp != gcp))
+		return -EINVAL;
+
+	/*
+	 * Out of the slot first: the last pair takes its place. Only the slot
+	 * array and tmp->idx change, and tmp->idx is still i when tmp is
+	 * @gcp, so the release below logs the same index.
+	 */
+	tmp = gcs->pairs[--gcs->nr];
+	gcs->pairs[gcs->nr] = NULL;
+	gcs->pairs[i] = tmp;
+	tmp->idx = i;
+
+	gwp_conn_pair_release(w, gcp);
 	shrink_conn_slot(w);
 	return 0;
 }
@@ -5389,7 +5236,8 @@ int gwp_get_orig_dst(int fd, const struct gwp_sockaddr *client,
 	if (r)
 		return r;
 
-	if (gwp_sockaddr_ip_eq(dst, &local) && sa_port_h(dst) == sa_port_h(&local))
+	if (gwp_sockaddr_ip_eq(dst, &local) &&
+	    gwp_sockaddr_port_h(dst) == gwp_sockaddr_port_h(&local))
 		return -ELOOP;
 
 	return 0;
@@ -5409,24 +5257,6 @@ static void set_v4mapped(struct in6_addr *a6, const void *v4)
 	memcpy(&a6->s6_addr[12], v4, 4);
 }
 
-/* Canonicalise an address to (is_v4, pointer to its 4- or 16-byte IP). */
-static void sockaddr_canon_ip(const struct gwp_sockaddr *a, bool *is_v4,
-			      const uint8_t **ip)
-{
-	if (a->sa.sa_family == AF_INET) {
-		*is_v4 = true;
-		*ip = (const uint8_t *)&a->i4.sin_addr;
-		return;
-	}
-	if (IN6_IS_ADDR_V4MAPPED(&a->i6.sin6_addr)) {
-		*is_v4 = true;
-		*ip = &a->i6.sin6_addr.s6_addr[12];
-		return;
-	}
-	*is_v4 = false;
-	*ip = a->i6.sin6_addr.s6_addr;
-}
-
 /*
  * Write to @out the form of source @src that a socket about to dial @dst can
  * bind. An IPv4-mapped address is IPv4 traffic on an AF_INET6 socket, so what
@@ -5441,8 +5271,8 @@ static bool conn_bind_src(struct gwp_sockaddr *out,
 	const uint8_t *src_ip, *dst_ip;
 	bool src_v4, dst_v4;
 
-	sockaddr_canon_ip(src, &src_v4, &src_ip);
-	sockaddr_canon_ip(dst, &dst_v4, &dst_ip);
+	gwp_sockaddr_canon_ip(src, &src_v4, &src_ip);
+	gwp_sockaddr_canon_ip(dst, &dst_v4, &dst_ip);
 	if (src_v4 != dst_v4)
 		return false;
 
@@ -5462,6 +5292,28 @@ static bool conn_bind_src(struct gwp_sockaddr *out,
 		set_v4mapped(&out->i6.sin6_addr, src_ip);
 	}
 	return true;
+}
+
+/*
+ * The bind spec for a connection or a datagram: a matching ACL -j BIND rule
+ * in @so, else the --bind-source/--bind-iface default (*@global set), else
+ * NULL. The rule replaces the default wholesale, exactly as -j MARK replaces
+ * --mark: a rule that names only an interface must not silently inherit the
+ * global source address, which would apply a policy neither the rule nor the
+ * default describes.
+ */
+static inline const struct gwp_acl_bind *
+conn_pick_bind(const struct gwp_ctx *ctx, const struct gwp_conn_sockopt *so,
+	       bool *global)
+{
+	*global = false;
+	if (so && so->bind.set)
+		return &so->bind;
+	if (ctx->bind_def.set) {
+		*global = true;
+		return &ctx->bind_def;
+	}
+	return NULL;
 }
 
 /*
@@ -5523,8 +5375,7 @@ static int apply_conn_bind(struct gwp_wrk *w, int fd,
 			return -EAFNOSUPPORT;
 		}
 
-		len = (s->sa.sa_family == AF_INET) ? sizeof(struct sockaddr_in)
-						   : sizeof(struct sockaddr_in6);
+		len = gwp_sockaddr_len(s);
 
 		/*
 		 * With no port asked for, leave choosing one to connect(), which
@@ -5534,8 +5385,7 @@ static int apply_conn_bind(struct gwp_wrk *w, int fd,
 		 * port range. Not fatal: only pre-4.2 kernels refuse it, and the
 		 * source is pinned either way. IPv6 sockets take it at SOL_IP too.
 		 */
-		port = (s->sa.sa_family == AF_INET) ? s->i4.sin_port
-						    : s->i6.sin6_port;
+		port = gwp_sockaddr_port(s);
 		if (!port)
 			setskopt_int(fd, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, 1);
 
@@ -5569,13 +5419,30 @@ void gwp_setup_cli_sock_options(struct gwp_wrk *w, int fd)
 		setskopt_int(fd, IPPROTO_TCP, TCP_KEEPCNT, cfg->tcp_keepcnt);
 }
 
+/*
+ * 0 when --outgoing-family lets this proxy send a connection to @a, else
+ * -EAFNOSUPPORT, logged. For the TCP dial and the address an upstream is
+ * asked for; the startup and UDP relay checks say more in their own words.
+ */
+static inline int outgoing_family_check(struct gwp_ctx *ctx,
+					const struct gwp_sockaddr *a)
+{
+	if (gwp_ctx_outgoing_family_ok(ctx, a))
+		return 0;
+
+	pr_info(&ctx->lh, "--outgoing-family refuses target %s", ip_to_str(a));
+	return -EAFNOSUPPORT;
+}
+
 __hot
 int gwp_create_sock_target(struct gwp_wrk *w, struct gwp_sockaddr *addr,
 			   const struct gwp_conn_sockopt *so,
 			   bool *is_target_alive, bool non_block)
 {
 	int t = SOCK_STREAM | SOCK_CLOEXEC | (non_block ? SOCK_NONBLOCK : 0);
+	const struct gwp_acl_bind *b;
 	socklen_t len;
+	bool global;
 	int fd, r;
 
 	/*
@@ -5584,11 +5451,9 @@ int gwp_create_sock_target(struct gwp_wrk *w, struct gwp_sockaddr *addr,
 	 * "-j DNAT" rewrite into the forbidden family is caught here too.
 	 * -EAFNOSUPPORT reaches the client as SOCKS5 REP 0x08 / HTTP 502.
 	 */
-	if (!gwp_ctx_outgoing_family_ok(w->ctx, addr)) {
-		pr_info(&w->ctx->lh,
-			"--outgoing-family refuses target %s", ip_to_str(addr));
-		return -EAFNOSUPPORT;
-	}
+	r = outgoing_family_check(w->ctx, addr);
+	if (r)
+		return r;
 
 	fd = __sys_socket(addr->sa.sa_family, t, 0);
 	if (unlikely(fd < 0))
@@ -5620,20 +5485,11 @@ int gwp_create_sock_target(struct gwp_wrk *w, struct gwp_sockaddr *addr,
 	/*
 	 * Pin the source interface/address before connect. Strict -- a failure
 	 * drops the connection rather than falling back to the wrong source
-	 * (see apply_conn_bind). A matching ACL -j BIND rule replaces the
-	 * global --bind-source/--bind-iface default wholesale, exactly as -j
-	 * MARK replaces --mark: a rule that names only an interface must not
-	 * silently inherit the global source address, which would apply a
-	 * policy neither the rule nor the default describes.
+	 * (see apply_conn_bind). Which spec applies: see conn_pick_bind().
 	 */
-	if (so && so->bind.set) {
-		r = apply_conn_bind(w, fd, addr, &so->bind, false);
-		if (unlikely(r)) {
-			__sys_close(fd);
-			return r;
-		}
-	} else if (w->ctx->bind_def.set) {
-		r = apply_conn_bind(w, fd, addr, &w->ctx->bind_def, true);
+	b = conn_pick_bind(w->ctx, so, &global);
+	if (b) {
+		r = apply_conn_bind(w, fd, addr, b, global);
 		if (unlikely(r)) {
 			__sys_close(fd);
 			return r;
@@ -5651,8 +5507,7 @@ int gwp_create_sock_target(struct gwp_wrk *w, struct gwp_sockaddr *addr,
 		return fd;
 	}
 
-	len = (addr->sa.sa_family == AF_INET) ? sizeof(struct sockaddr_in)
-					      : sizeof(struct sockaddr_in6);
+	len = gwp_sockaddr_len(addr);
 	r = __sys_connect(fd, &addr->sa, len);
 	if (likely(r)) {
 		if (r != -EINPROGRESS) {
@@ -5690,6 +5545,31 @@ static int socks5_translate_err(int err)
 	}
 }
 
+/*
+ * Fill @a (SOCKS5 address form) from an AF_INET or AF_INET6 sockaddr, as is: a
+ * v4-mapped address stays IPv6, and @a is not cleared first. Inline: the UDP
+ * relay converts one reply source per datagram. Returns 0, or -EAFNOSUPPORT
+ * for another family, leaving @a untouched.
+ */
+static inline int socks5_addr_from_sockaddr(const struct gwp_sockaddr *sa,
+					    struct gwp_socks5_addr *a)
+{
+	switch (sa->sa.sa_family) {
+	case AF_INET:
+		a->ver = GWP_SOCKS5_ATYP_IPV4;
+		memcpy(a->ip4, &sa->i4.sin_addr, 4);
+		a->port = sa->i4.sin_port;
+		return 0;
+	case AF_INET6:
+		a->ver = GWP_SOCKS5_ATYP_IPV6;
+		memcpy(a->ip6, &sa->i6.sin6_addr, 16);
+		a->port = sa->i6.sin6_port;
+		return 0;
+	default:
+		return -EAFNOSUPPORT;
+	}
+}
+
 static int get_local_addr_for_socks5(struct gwp_ctx *ctx, int fd,
 				     struct gwp_socks5_addr *ba)
 {
@@ -5703,22 +5583,12 @@ static int get_local_addr_for_socks5(struct gwp_ctx *ctx, int fd,
 		return r;
 	}
 
-	switch (t.sa.sa_family) {
-	case AF_INET:
-		ba->ver = GWP_SOCKS5_ATYP_IPV4;
-		memcpy(&ba->ip4, &t.i4.sin_addr, 4);
-		ba->port = t.i4.sin_port;
-		return 0;
-	case AF_INET6:
-		ba->ver = GWP_SOCKS5_ATYP_IPV6;
-		memcpy(&ba->ip6, &t.i6.sin6_addr, 16);
-		ba->port = t.i6.sin6_port;
-		return 0;
-	default:
+	/* Not unmapped: BND.ADDR is the local address as the socket has it. */
+	r = socks5_addr_from_sockaddr(&t, ba);
+	if (r)
 		pr_err(&ctx->lh, "Unsupported address family %d for local socket",
 			t.sa.sa_family);
-		return -EAFNOSUPPORT;
-	}
+	return r;
 }
 
 /*
@@ -5730,36 +5600,65 @@ int gwp_socks5_build_connect_reply(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 				   int err, void *out, size_t *out_len)
 {
 	struct gwp_socks5_conn *sc = gcp->s5_conn;
-	struct gwp_socks5_addr ba;
+	struct gwp_socks5_addr ba, *bap = NULL;
 	int r;
 
+	/* A failure reply carries the all-zero IPv4 address (NULL). */
 	if (err == 0) {
 		r = get_local_addr_for_socks5(w->ctx, gcp->target.fd, &ba);
 		if (unlikely(r))
 			return r;
-	} else {
-		memset(&ba, 0, sizeof(ba));
-		ba.ver = GWP_SOCKS5_ATYP_IPV4;
+		bap = &ba;
 	}
 
 	err = socks5_translate_err(err);
-	return gwp_socks5_conn_cmd_connect_res(sc, &ba, err, out, out_len);
+	return gwp_socks5_conn_cmd_connect_res(sc, bap, err, out, out_len);
 }
 
 __hot
 int gwp_socks5_prep_connect_reply(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 				  int err)
 {
-	size_t out_len = gcp->target.cap - gcp->target.len;
-	void *out = gcp->target.buf + gcp->target.len;
+	size_t out_len = gwp_conn_buf_room(&gcp->target);
+	void *out = gwp_conn_buf_tail(&gcp->target);
 	int r;
 
 	r = gwp_socks5_build_connect_reply(w, gcp, err, out, &out_len);
 	if (r < 0)
 		return r;
 
-	gcp->target.len += out_len;
+	gwp_conn_buf_commit(&gcp->target, out_len);
 	return 0;
+}
+
+/*
+ * Append the fixed HTTP reply @build makes to @t's unsent bytes. Returns 0,
+ * or the builder's error (-ENOBUFS) when the reply does not fit, in which
+ * case nothing is queued.
+ */
+static int gwp_http_queue_reply(struct gwp_conn *t,
+				int (*build)(void *out, size_t out_cap))
+{
+	int r = build(gwp_conn_buf_tail(t), gwp_conn_buf_room(t));
+
+	if (r < 0)
+		return r;
+	gwp_conn_buf_commit(t, (size_t)r);
+	return 0;
+}
+
+/*
+ * Take the pair's one final answer: false when an earlier failure or refusal
+ * has already given it (see gwp_conn_fail_reply()), otherwise mark it given
+ * and the client's reply as its last.
+ */
+static inline bool gwp_conn_claim_final_reply(struct gwp_conn_pair *gcp)
+{
+	if (gcp->flags & GWP_CONN_FLAG_FAIL_REPLIED)
+		return false;
+	gcp->flags |= GWP_CONN_FLAG_FAIL_REPLIED;
+	gcp->client.last_reply = true;
+	return true;
 }
 
 int gwp_conn_fail_reply(struct gwp_wrk *w, struct gwp_conn_pair *gcp, int err)
@@ -5779,10 +5678,8 @@ int gwp_conn_fail_reply(struct gwp_wrk *w, struct gwp_conn_pair *gcp, int err)
 	 * would follow it, or be written over it. The SOCKS5 reply builder
 	 * refuses a second reply by its state; the HTTP ones would not.
 	 */
-	if (gcp->flags & GWP_CONN_FLAG_FAIL_REPLIED)
+	if (!gwp_conn_claim_final_reply(gcp))
 		return 0;
-	gcp->flags |= GWP_CONN_FLAG_FAIL_REPLIED;
-	gcp->client.last_reply = true;
 	if (timed_out)
 		err = -ETIMEDOUT;
 
@@ -5805,20 +5702,10 @@ int gwp_conn_fail_reply(struct gwp_wrk *w, struct gwp_conn_pair *gcp, int err)
 	if (gcp->prot_type == GWP_PROT_TYPE_SOCKS5)
 		return gwp_socks5_prep_connect_reply(w, gcp, err);
 
-	if (gcp->prot_type == GWP_PROT_TYPE_HTTP) {
-		void *out = gcp->target.buf + gcp->target.len;
-		size_t cap = gcp->target.cap - gcp->target.len;
-		int r;
-
-		if (timed_out)
-			r = gwp_http_build_gateway_timeout_reply(out, cap);
-		else
-			r = gwp_http_build_bad_gateway_reply(out, cap);
-		if (r < 0)
-			return r;
-		gcp->target.len += (uint32_t)r;
-		return 0;
-	}
+	if (gcp->prot_type == GWP_PROT_TYPE_HTTP)
+		return gwp_http_queue_reply(&gcp->target, timed_out ?
+					    gwp_http_build_gateway_timeout_reply :
+					    gwp_http_build_bad_gateway_reply);
 
 	return 0;	/* plain/transparent forwarding speaks no protocol */
 }
@@ -5845,10 +5732,8 @@ int gwp_dns_start_failed(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 int gwp_acl_reject_reply(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
 	/* A final answer as well, see gwp_conn_fail_reply(). */
-	if (gcp->flags & GWP_CONN_FLAG_FAIL_REPLIED)
+	if (!gwp_conn_claim_final_reply(gcp))
 		return -EACCES;
-	gcp->flags |= GWP_CONN_FLAG_FAIL_REPLIED;
-	gcp->client.last_reply = true;
 
 	pr_info(&w->ctx->lh, "ACL denied target %s for client %s (idx=%u)",
 		gwp_upstream_dst_str(gcp), ip_to_str(&gcp->client_addr),
@@ -5860,13 +5745,11 @@ int gwp_acl_reject_reply(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 		if (r)
 			return r;
 	} else if (gcp->prot_type == GWP_PROT_TYPE_HTTP) {
-		int r = gwp_http_build_forbidden_reply(
-				gcp->target.buf + gcp->target.len,
-				gcp->target.cap - gcp->target.len);
+		int r = gwp_http_queue_reply(&gcp->target,
+					     gwp_http_build_forbidden_reply);
 
-		if (r < 0)
+		if (r)
 			return r;
-		gcp->target.len += (uint32_t)r;
 	}
 	return -EACCES;
 }
@@ -5905,20 +5788,7 @@ static int upstream_dst_from_sockaddr(const struct gwp_sockaddr *sa,
 				      struct gwp_socks5_addr *out)
 {
 	memset(out, 0, sizeof(*out));
-	switch (sa->sa.sa_family) {
-	case AF_INET:
-		out->ver = GWP_SOCKS5_ATYP_IPV4;
-		memcpy(out->ip4, &sa->i4.sin_addr, 4);
-		out->port = sa->i4.sin_port;
-		return 0;
-	case AF_INET6:
-		out->ver = GWP_SOCKS5_ATYP_IPV6;
-		memcpy(out->ip6, &sa->i6.sin6_addr, 16);
-		out->port = sa->i6.sin6_port;
-		return 0;
-	default:
-		return -EAFNOSUPPORT;
-	}
+	return socks5_addr_from_sockaddr(sa, out);
 }
 
 /*
@@ -5961,7 +5831,7 @@ static int upstream_dst_from_hostport(const char *hostport,
 	if (!colon)
 		return -EINVAL;
 	*colon = '\0';
-	if (parse_port(colon + 1, &port) || !port)
+	if (gwp_parse_port(colon + 1, &port) || !port)
 		return -EINVAL;
 
 	host = buf;
@@ -5984,43 +5854,46 @@ static int upstream_dst_from_hostport(const char *hostport,
  */
 static bool req_host_valid(const char *host)
 {
+	size_t n = strlen(host);
 	struct in6_addr a6;
-	size_t label = 0;
-	size_t n = 0;
 
 	if (inet_pton(AF_INET6, host, &a6) == 1)
 		return true;
 
-	for (; host[n]; n++) {
-		unsigned char c = (unsigned char)host[n];
-
-		if (c == '.') {
-			if (!label)
-				return false;
-			label = 0;
-			continue;
-		}
-		if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
-		    !(c >= '0' && c <= '9') && c != '-' && c != '_')
-			return false;
-		/*
-		 * A label's length byte leaves room for 63 octets (RFC 1035
-		 * 2.3.4): a longer one can never resolve either.
-		 */
-		if (++label > 63)
-			return false;
-	}
-
-	/*
-	 * At most 253 characters, 254 with the root's dot: on the wire a name
-	 * takes a length byte per label and the root's zero, two more than its
-	 * text without that dot, and may not exceed 255 octets (RFC 1035
-	 * 2.3.4). A longer one can never resolve, so it is malformed, whichever
-	 * resolver would look it up.
-	 */
+	/* The root's dot may end the name; it is not part of a label. */
 	if (n && host[n - 1] == '.')
 		n--;
-	return n > 0 && n <= 253;
+	return gwp_dns_name_ok(host, n, false);
+}
+
+int gwp_socks5_addr_str(const struct gwp_socks5_addr *a, const char *pfx,
+			char *buf, size_t cap)
+{
+	uint16_t port = ntohs(a->port);
+	char ip[INET6_ADDRSTRLEN];
+	int n;
+
+	switch (a->ver) {
+	case GWP_SOCKS5_ATYP_DOMAIN:
+		n = snprintf(buf, cap, "%s%s:%u", pfx, a->domain.str, port);
+		break;
+	case GWP_SOCKS5_ATYP_IPV4:
+		if (!inet_ntop(AF_INET, a->ip4, ip, sizeof(ip)))
+			return -EINVAL;
+		n = snprintf(buf, cap, "%s%s:%u", pfx, ip, port);
+		break;
+	case GWP_SOCKS5_ATYP_IPV6:
+		if (!inet_ntop(AF_INET6, a->ip6, ip, sizeof(ip)))
+			return -EINVAL;
+		n = snprintf(buf, cap, "%s[%s]:%u", pfx, ip, port);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (n < 0 || (size_t)n >= cap)
+		return -EINVAL;
+	return 0;
 }
 
 /*
@@ -6030,34 +5903,11 @@ static bool req_host_valid(const char *host)
 int gwp_upstream_authority(const struct gwp_socks5_addr *dst, char *buf,
 			   size_t cap)
 {
-	uint16_t port = ntohs(dst->port);
-	char ip[INET6_ADDRSTRLEN];
-	int n;
-
-	switch (dst->ver) {
-	case GWP_SOCKS5_ATYP_DOMAIN:
-		/* It goes into a request line: never let it end one early. */
-		if (!req_host_valid(dst->domain.str))
-			return -EINVAL;
-		n = snprintf(buf, cap, "%s:%u", dst->domain.str, port);
-		break;
-	case GWP_SOCKS5_ATYP_IPV4:
-		if (!inet_ntop(AF_INET, dst->ip4, ip, sizeof(ip)))
-			return -EINVAL;
-		n = snprintf(buf, cap, "%s:%u", ip, port);
-		break;
-	case GWP_SOCKS5_ATYP_IPV6:
-		if (!inet_ntop(AF_INET6, dst->ip6, ip, sizeof(ip)))
-			return -EINVAL;
-		n = snprintf(buf, cap, "[%s]:%u", ip, port);
-		break;
-	default:
+	/* It goes into a request line: never let it end one early. */
+	if (dst->ver == GWP_SOCKS5_ATYP_DOMAIN &&
+	    !req_host_valid(dst->domain.str))
 		return -EINVAL;
-	}
-
-	if (n < 0 || (size_t)n >= cap)
-		return -EINVAL;
-	return 0;
+	return gwp_socks5_addr_str(dst, "", buf, cap);
 }
 
 /*
@@ -6113,6 +5963,112 @@ void gwp_conn_set_single_candidate(struct gwp_conn_pair *gcp,
 				   const struct gwp_sockaddr *addr)
 {
 	gwp_conn_set_candidates(gcp, addr, 1);
+}
+
+int gwp_conn_next_candidate(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
+			    int err, const struct gwp_connect_ops *ops)
+{
+	bool acl_denied = false;
+	int r;
+
+	/*
+	 * No candidate list at all: socks5h:// hands the hostname to the
+	 * upstream proxy and never resolves it here, so target_addr stays
+	 * unset and there is exactly one connect to make -- to the upstream.
+	 * Attempt it once, leaving target_addr untouched so the ACL keeps
+	 * seeing "no resolved IP" and matches on -m domain as before.
+	 */
+	if (!gcp->nr_cand) {
+		if (gcp->next_cand)
+			goto exhausted;
+
+		gcp->next_cand = 1;
+		if (!gwp_ctx_acl_target_allowed(w->ctx, gcp))
+			return ops->acl_reject(w, gcp);
+
+		err = ops->start(w, gcp, 0);
+		if (!err)
+			return 0;
+		goto exhausted;
+	}
+
+	while (gcp->next_cand < gcp->nr_cand) {
+		uint8_t slot = gcp->next_cand;
+
+		gcp->target_addr = gcp->cand[gcp->next_cand++];
+
+		if (!gwp_ctx_acl_target_allowed(w->ctx, gcp)) {
+			acl_denied = true;
+			continue;
+		}
+
+		gcp->flags |= GWP_CONN_FLAG_ACL_CAND_OK;
+		err = ops->start(w, gcp, slot);
+		if (!err) {
+			/*
+			 * Racing: do not wait for this attempt to resolve
+			 * before queueing the next one.
+			 */
+			return ops->arm_race(w, gcp);
+		}
+
+		pr_dbg(&w->ctx->lh, "Target %s did not start: %s (idx=%u)",
+			ip_to_str(&gcp->target_addr), strerror(-err), gcp->idx);
+
+		if (ops->wait_fd && ops->wait_fd(w, gcp, err))
+			return 0;
+
+		/*
+		 * Chaining: every attempt dials the same upstream proxy, so
+		 * walking the target's addresses would just repeat the same
+		 * failure. The candidates still matter for the ACL above and
+		 * for the destination named to the upstream. Not so for a
+		 * -j MARK or -j BIND, which is this candidate's alone: the
+		 * next one may well carry another, or none.
+		 */
+		if (gcp->upstream && !gcp->acl_sockopt.mark_set &&
+		    !gcp->acl_sockopt.bind.set)
+			break;
+	}
+
+	/*
+	 * Nothing new could be started. If earlier attempts are still racing,
+	 * one of them may yet succeed -- wait for it rather than failing now.
+	 */
+	if (gwp_has_inflight_attempt(gcp))
+		return 0;
+
+	/*
+	 * The ACL is the reason this request failed only if it denied every
+	 * candidate. Once any address was allowed -- possibly on an earlier
+	 * walk, whose attempt has since failed -- the honest answer is that
+	 * attempt's error, not a rejection that applies to the addresses we
+	 * merely skipped.
+	 */
+	if (acl_denied && !(gcp->flags & GWP_CONN_FLAG_ACL_CAND_OK))
+		return ops->acl_reject(w, gcp);
+
+exhausted:
+	pr_dbg(&w->ctx->lh, "No target address left to try (idx=%u): %s",
+		gcp->idx, strerror(-err));
+	/* No socket left to close: the retry walks the candidates again. */
+	if (gwp_conn_upstream_failed(w, gcp, err, true)) {
+		gcp->next_cand = 0;
+		return gwp_conn_next_candidate(w, gcp, err, ops);
+	}
+
+	/*
+	 * Report the failure instead of just hanging up, so the client learns
+	 * the target refused rather than guessing: a SOCKS5 REP (RFC 1928 s6)
+	 * or an HTTP 502. Sent (or queued) before the error return tears the
+	 * pair down, as the ACL rejection is.
+	 */
+	if (!gwp_conn_fail_reply(w, gcp, err) && gcp->target.len) {
+		r = ops->send_reply(w, gcp);
+		if (unlikely(r))
+			return r;
+	}
+	return err;
 }
 
 /*
@@ -6302,14 +6258,17 @@ static int socks5_prepare_target_addr_domain(struct gwp_wrk *w,
 					       ntohs(dst->port));
 	/* The name may have lost its trailing dot. */
 	dst->domain.len = (uint8_t)strlen(dst->domain.str);
-	if (r == -EINPROGRESS)
-		gcp->conn_state = CONN_STATE_SOCKS5_DNS_QUERY;
-	else if (r == -EINVAL && !gwp_conn_fail_reply(w, gcp, r))
+	if (r == -EINVAL && !gwp_conn_fail_reply(w, gcp, r))
 		return -EBADMSG;	/* the REP 0x01 goes out first */
 
 	return r;
 }
 
+/*
+ * Resolve the SOCKS5 CONNECT destination into the candidates. -EINPROGRESS
+ * means a DNS lookup is under way; the caller owns the state change that
+ * follows (CONN_STATE_SOCKS5_DNS_QUERY then, CONN_STATE_SOCKS5_CONNECT on 0).
+ */
 int gwp_socks5_prepare_target_addr(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
 	struct gwp_sockaddr *ta = &gcp->target_addr;
@@ -6323,28 +6282,22 @@ int gwp_socks5_prepare_target_addr(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	memset(ta, 0, sizeof(*ta));
 	switch (dst->ver) {
 	case GWP_SOCKS5_ATYP_IPV4:
-		memcpy(&ta->i4.sin_addr, &dst->ip4, 4);
-		ta->i4.sin_port = dst->port;
-		ta->i4.sin_family = AF_INET;
-		gwp_conn_set_single_candidate(gcp, ta);
-		r = conn_pick_upstream(w->ctx, gcp, NULL, ta, ntohs(dst->port));
-		if (r)
-			return pick_refused(w, gcp, r);
-		return 0;
+		gwp_sockaddr_set(ta, AF_INET, dst->ip4, dst->port);
+		break;
 	case GWP_SOCKS5_ATYP_IPV6:
-		memcpy(&ta->i6.sin6_addr, &dst->ip6, 16);
-		ta->i6.sin6_port = dst->port;
-		ta->i6.sin6_family = AF_INET6;
-		gwp_conn_set_single_candidate(gcp, ta);
-		r = conn_pick_upstream(w->ctx, gcp, NULL, ta, ntohs(dst->port));
-		if (r)
-			return pick_refused(w, gcp, r);
-		return 0;
+		gwp_sockaddr_set(ta, AF_INET6, dst->ip6, dst->port);
+		break;
 	case GWP_SOCKS5_ATYP_DOMAIN:
 		return socks5_prepare_target_addr_domain(w, gcp);
+	default:
+		return -ENOSYS;
 	}
 
-	return -ENOSYS;
+	gwp_conn_set_single_candidate(gcp, ta);
+	r = conn_pick_upstream(w->ctx, gcp, NULL, ta, ntohs(dst->port));
+	if (r)
+		return pick_refused(w, gcp, r);
+	return 0;
 }
 
 int gwp_socks5_handle_data(struct gwp_conn_pair *gcp)
@@ -6358,13 +6311,13 @@ int gwp_socks5_handle_data(struct gwp_conn_pair *gcp)
 
 	in = gcp->client.buf;
 	in_len = gcp->client.len;
-	out = gcp->target.buf + gcp->target.len;
-	out_len = gcp->target.cap - gcp->target.len;
+	out = gwp_conn_buf_tail(&gcp->target);
+	out_len = gwp_conn_buf_room(&gcp->target);
 	r = gwp_socks5_conn_handle_data(sc, in, &in_len, out, &out_len);
 	if (r == -ENOBUFS)
 		return r;
 	gwp_conn_buf_advance(&gcp->client, in_len);
-	gcp->target.len += out_len;
+	gwp_conn_buf_commit(&gcp->target, out_len);
 	return (r == -EAGAIN) ? 0 : r;
 }
 
@@ -6504,7 +6457,7 @@ bool gwp_ctx_outgoing_family_ok(const struct gwp_ctx *ctx,
 	if (ctx->cfg.outgoing_family == GWP_OUT_FAMILY_ANY)
 		return true;
 
-	sockaddr_canon_ip(a, &is_v4, &ip);
+	gwp_sockaddr_canon_ip(a, &is_v4, &ip);
 	if (ctx->cfg.outgoing_family == GWP_OUT_FAMILY_IPV4)
 		return is_v4;
 	return !is_v4;
@@ -6514,6 +6467,7 @@ int gwp_conn_dial_addr(struct gwp_ctx *ctx, struct gwp_conn_pair *gcp,
 		       struct gwp_sockaddr **addr)
 {
 	int fam = gcp->target_addr.sa.sa_family;
+	int r;
 
 	if (!gcp->upstream) {
 		*addr = &gcp->target_addr;
@@ -6528,11 +6482,10 @@ int gwp_conn_dial_addr(struct gwp_ctx *ctx, struct gwp_conn_pair *gcp,
 	 * replaced such a hostname has updated target_addr too.
 	 */
 	if (gcp->up_dst.ver != GWP_SOCKS5_ATYP_DOMAIN &&
-	    (fam == AF_INET || fam == AF_INET6) &&
-	    !gwp_ctx_outgoing_family_ok(ctx, &gcp->target_addr)) {
-		pr_info(&ctx->lh, "--outgoing-family refuses target %s",
-			ip_to_str(&gcp->target_addr));
-		return -EAFNOSUPPORT;
+	    (fam == AF_INET || fam == AF_INET6)) {
+		r = outgoing_family_check(ctx, &gcp->target_addr);
+		if (r)
+			return r;
 	}
 
 	*addr = &gcp->upstream->addr;
@@ -6551,8 +6504,8 @@ bool gwp_sockaddr_ip_eq(const struct gwp_sockaddr *a, const struct gwp_sockaddr 
 	const uint8_t *ai, *bi;
 	bool av4, bv4;
 
-	sockaddr_canon_ip(a, &av4, &ai);
-	sockaddr_canon_ip(b, &bv4, &bi);
+	gwp_sockaddr_canon_ip(a, &av4, &ai);
+	gwp_sockaddr_canon_ip(b, &bv4, &bi);
 	if (av4 != bv4)
 		return false;
 	return !memcmp(ai, bi, av4 ? 4 : 16);
@@ -6584,7 +6537,7 @@ static int route_is_local(const struct gwp_sockaddr *a)
 	bool v4;
 	int fd;
 
-	sockaddr_canon_ip(a, &v4, &ip);
+	gwp_sockaddr_canon_ip(a, &v4, &ip);
 	ip_len = v4 ? 4 : 16;
 
 	memset(&req, 0, sizeof(req));
@@ -6664,13 +6617,12 @@ static void target_connect_addr(const struct gwp_wrk *w,
 {
 	static const uint8_t any[sizeof(struct in6_addr)];
 	static const uint8_t lo4[4] = { 127, 0, 0, 1 };
-	const struct gwp_acl_bind *b = gcp->acl_sockopt.bind.set ?
-				       &gcp->acl_sockopt.bind : &w->ctx->bind_def;
+	const struct gwp_acl_bind *b;
 	const uint8_t *ip;
-	bool v4;
+	bool v4, global;
 
 	*out = *dst;
-	sockaddr_canon_ip(dst, &v4, &ip);
+	gwp_sockaddr_canon_ip(dst, &v4, &ip);
 	if (memcmp(ip, any, v4 ? 4 : 16))
 		return;
 
@@ -6679,8 +6631,10 @@ static void target_connect_addr(const struct gwp_wrk *w,
 		return;
 	}
 
-	if (b->set && b->have_src && conn_bind_src(out, &b->src, dst)) {
-		sockaddr_canon_ip(out, &v4, &ip);
+	/* The source this connection's socket was bound to, if any. */
+	b = conn_pick_bind(w->ctx, &gcp->acl_sockopt, &global);
+	if (b && b->have_src && conn_bind_src(out, &b->src, dst)) {
+		gwp_sockaddr_canon_ip(out, &v4, &ip);
 		if (memcmp(ip, any, 4))
 			return;
 	}
@@ -6729,12 +6683,12 @@ bool gwp_target_is_self(struct gwp_wrk *w, const struct gwp_conn_pair *gcp,
 
 	if (gcp->upstream)
 		dst = &gcp->upstream->addr;
-	if (sa_port_h(dst) != sa_port_h(lst))
+	if (gwp_sockaddr_port_h(dst) != gwp_sockaddr_port_h(lst))
 		return false;
 
-	sockaddr_canon_ip(lst, &lv4, &lip);
+	gwp_sockaddr_canon_ip(lst, &lv4, &lip);
 	target_connect_addr(w, gcp, dst, &to);
-	sockaddr_canon_ip(&to, &dv4, &dip);
+	gwp_sockaddr_canon_ip(&to, &dv4, &dip);
 	if (memcmp(lip, any, lv4 ? 4 : 16)) {
 		self = gwp_sockaddr_ip_eq(&to, lst);
 	} else if (lv4 ? !dv4 : (dv4 && w->ctx->cfg.bind_ipv6_only)) {
@@ -6785,9 +6739,8 @@ static bool udp_up_domain_allowed(struct gwp_ctx *ctx, struct gwp_conn_pair *gcp
 	    u->dport == d->port && !strcmp(u->dom, d->domain.str))
 		return u->ok;
 
-	acl_out_req(&req, &gcp->udp_peer, NULL, d->domain.str,
-		    gcp_req_user(gcp), GWP_ACL_PROTO_UDP);
-	req.dport = ntohs(d->port);
+	acl_out_req(&req, &gcp->udp_peer, NULL, ntohs(d->port), d->domain.str,
+		    gcp_req_user(gcp), NULL, GWP_ACL_PROTO_UDP);
 	ok = gwp_acl_eval_output(ctx->acl, &req) == GWP_ACL_ACCEPT;
 	gwp_acl_req_release(&req);
 
@@ -6797,6 +6750,23 @@ static bool udp_up_domain_allowed(struct gwp_ctx *ctx, struct gwp_conn_pair *gcp
 	memcpy(u->dom, d->domain.str, (size_t)d->domain.len + 1);
 	u->ok = ok;
 	return ok;
+}
+
+/*
+ * Send the @len bytes at @buf to @gcp's client, from the address it sent its
+ * UDP ASSOCIATE to.
+ */
+static inline enum gwp_udp_act udp_out_to_client(struct gwp_conn_pair *gcp,
+						 struct gwp_udp_out *out,
+						 unsigned char *buf,
+						 size_t len)
+{
+	out->buf = buf;
+	out->len = len;
+	out->dst = gcp->udp_peer;
+	out->dstlen = gwp_sockaddr_len(&gcp->udp_peer);
+	out->from = &gcp->udp_local;
+	return GWP_UDP_TO_CLIENT;
 }
 
 /*
@@ -6869,13 +6839,7 @@ from_relay:
 	if (!gwp_sockaddr_eq(src, &u->relay) ||
 	    gwp_socks5_udp_parse_hdr(base, n, &dst, &hdr_len))
 		return GWP_UDP_DROP;
-	out->buf = base;
-	out->len = n;
-	out->dst = gcp->udp_peer;
-	out->dstlen = gcp->udp_peer.sa.sa_family == AF_INET ?
-		      sizeof(gcp->udp_peer.i4) : sizeof(gcp->udp_peer.i6);
-	out->from = &gcp->udp_local;
-	return GWP_UDP_TO_CLIENT;
+	return udp_out_to_client(gcp, out, base, n);
 }
 
 /* The failures of udp_egress() an association has logged, once each. */
@@ -6926,9 +6890,9 @@ static bool udp_egress(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	struct gwp_ctx *ctx = w->ctx;
 	struct gwp_udp_egress *eg = gcp->udp_eg;
 	const struct gwp_conn_sockopt *so = (eg && ctx->acl) ? &eg->so : NULL;
-	const struct gwp_acl_bind *b = NULL;
+	const struct gwp_acl_bind *b;
 	uint32_t mark = ctx->cfg.mark;
-	bool global = false;
+	bool global;
 	const char *why;
 	uint8_t bit;
 
@@ -6941,12 +6905,7 @@ static bool udp_egress(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	}
 
 	/* A -j BIND replaces --bind-source and --bind-iface wholesale. */
-	if (so && so->bind.set) {
-		b = &so->bind;
-	} else if (ctx->bind_def.set) {
-		b = &ctx->bind_def;
-		global = true;
-	}
+	b = conn_pick_bind(ctx, so, &global);
 	if (!b)
 		return true;
 	/* Allocated whenever there is a bind to apply, see the caller. */
@@ -7069,22 +7028,16 @@ enum gwp_udp_act gwp_udp_relay_classify(struct gwp_wrk *w,
 	} else {
 		/* Target -> client: prepend a header in the front slack. */
 		struct gwp_socks5_addr sa;
-		size_t h, hlen;
+		size_t hlen;
+		int h;
 
 		if (!udp_reply_allowed(w->ctx, gcp, src))
 			return GWP_UDP_DROP;	/* not a target of this client */
 		gwp_socks5_reply_addr_from_sockaddr(src, &sa);
-		h = (sa.ver == GWP_SOCKS5_ATYP_IPV4) ? 3 + 1 + 4 + 2
-						     : 3 + 1 + 16 + 2;
-		if (gwp_socks5_udp_build_hdr(&sa, base - h, h, &hlen))
+		h = gwp_socks5_udp_hdr_len(&sa);
+		if (h < 0 || gwp_socks5_udp_build_hdr(&sa, base - h, h, &hlen))
 			return GWP_UDP_DROP;
-		out->buf = base - h;
-		out->len = h + n;
-		out->dst = gcp->udp_peer;
-		out->dstlen = gcp->udp_peer.sa.sa_family == AF_INET ?
-			      sizeof(gcp->udp_peer.i4) : sizeof(gcp->udp_peer.i6);
-		out->from = &gcp->udp_local;
-		return GWP_UDP_TO_CLIENT;
+		return udp_out_to_client(gcp, out, base - h, h + n);
 	}
 }
 
@@ -7095,9 +7048,7 @@ int gwp_socks5_addr_to_sockaddr(const struct gwp_socks5_addr *a, int family,
 	switch (a->ver) {
 	case GWP_SOCKS5_ATYP_IPV4:
 		if (family == AF_INET) {
-			sa->i4.sin_family = AF_INET;
-			memcpy(&sa->i4.sin_addr, a->ip4, 4);
-			sa->i4.sin_port = a->port;
+			gwp_sockaddr_set(sa, AF_INET, a->ip4, a->port);
 			*slen = sizeof(sa->i4);
 			return 0;
 		}
@@ -7115,15 +7066,11 @@ int gwp_socks5_addr_to_sockaddr(const struct gwp_socks5_addr *a, int family,
 		if (family == AF_INET) {
 			if (!IN6_IS_ADDR_V4MAPPED((const struct in6_addr *)a->ip6))
 				return -EAFNOSUPPORT;
-			sa->i4.sin_family = AF_INET;
-			memcpy(&sa->i4.sin_addr, a->ip6 + 12, 4);
-			sa->i4.sin_port = a->port;
+			gwp_sockaddr_set(sa, AF_INET, a->ip6 + 12, a->port);
 			*slen = sizeof(sa->i4);
 			return 0;
 		}
-		sa->i6.sin6_family = AF_INET6;
-		memcpy(&sa->i6.sin6_addr, a->ip6, 16);
-		sa->i6.sin6_port = a->port;
+		gwp_sockaddr_set(sa, AF_INET6, a->ip6, a->port);
 		*slen = sizeof(sa->i6);
 		return 0;
 	default:
@@ -7140,21 +7087,14 @@ int gwp_socks5_addr_to_sockaddr(const struct gwp_socks5_addr *a, int family,
 void gwp_socks5_reply_addr_from_sockaddr(const struct gwp_sockaddr *src,
 					 struct gwp_socks5_addr *a)
 {
-	if (src->sa.sa_family == AF_INET) {
-		a->ver = GWP_SOCKS5_ATYP_IPV4;
-		memcpy(a->ip4, &src->i4.sin_addr, 4);
-		a->port = src->i4.sin_port;
-		return;
-	}
-	if (IN6_IS_ADDR_V4MAPPED(&src->i6.sin6_addr)) {
+	if (src->sa.sa_family == AF_INET6 &&
+	    IN6_IS_ADDR_V4MAPPED(&src->i6.sin6_addr)) {
 		a->ver = GWP_SOCKS5_ATYP_IPV4;
 		memcpy(a->ip4, &src->i6.sin6_addr.s6_addr[12], 4);
 		a->port = src->i6.sin6_port;
 		return;
 	}
-	a->ver = GWP_SOCKS5_ATYP_IPV6;
-	memcpy(a->ip6, &src->i6.sin6_addr, 16);
-	a->port = src->i6.sin6_port;
+	socks5_addr_from_sockaddr(src, a);
 }
 
 /*
@@ -7184,6 +7124,23 @@ static void udp_pin_declared(struct gwp_conn_pair *gcp, int family)
 }
 
 /*
+ * Read the local address of UDP ASSOCIATE socket @fd into @sa, logging a
+ * failure with @what naming the socket.
+ */
+static int udp_sockname(struct gwp_ctx *ctx, int fd, const char *what,
+			struct gwp_sockaddr *sa)
+{
+	socklen_t slen = sizeof(*sa);
+	int r;
+
+	r = __sys_getsockname(fd, &sa->sa, &slen);
+	if (r < 0)
+		pr_err(&ctx->lh, "UDP associate: getsockname(%s) failed: %s",
+			what, strerror(-r));
+	return r;
+}
+
+/*
  * What the client is told its relay is: BND.ADDR from the control
  * connection, the address the client reached the proxy at, and BND.PORT
  * from the relay socket. An IPv4 client of a dual-stack listener is told an
@@ -7201,30 +7158,21 @@ static int udp_client_bnd(struct gwp_ctx *ctx, struct gwp_conn_pair *gcp,
 			  struct gwp_socks5_addr *bnd)
 {
 	struct gwp_sockaddr local, ra;
-	socklen_t slen = sizeof(local);
 	int r;
 
-	r = __sys_getsockname(gcp->client.fd, &local.sa, &slen);
-	if (r < 0) {
-		pr_err(&ctx->lh, "UDP associate: getsockname(client) failed: %s",
-			strerror(-r));
+	r = udp_sockname(ctx, gcp->client.fd, "client", &local);
+	if (r < 0)
 		return r;
-	}
 	gcp->udp_local = local;
 	if (!relay) {
-		slen = sizeof(ra);
-		r = __sys_getsockname(gcp->udp_fd, &ra.sa, &slen);
-		if (r < 0) {
-			pr_err(&ctx->lh, "UDP associate: getsockname(relay) failed: %s",
-				strerror(-r));
+		r = udp_sockname(ctx, gcp->udp_fd, "relay", &ra);
+		if (r < 0)
 			return r;
-		}
 		relay = &ra;
 	}
 
 	gwp_socks5_reply_addr_from_sockaddr(&local, bnd);
-	bnd->port = relay->sa.sa_family == AF_INET ? relay->i4.sin_port :
-						     relay->i6.sin6_port;
+	bnd->port = gwp_sockaddr_port(relay);
 	return 0;
 }
 
@@ -7251,7 +7199,6 @@ int gwp_socks5_udp_associate_setup(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	struct gwp_ctx *ctx = w->ctx;
 	struct gwp_socks5_addr bnd;
 	struct gwp_sockaddr relay;
-	socklen_t slen;
 	socklen_t relay_len;
 	int fd = -1, r, rep = GWP_SOCKS5_REP_SUCCESS;
 	size_t out_len;
@@ -7331,30 +7278,16 @@ int gwp_socks5_udp_associate_setup(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	r = __sys_bind(fd, &relay.sa, relay_len);
 	if (r < 0) {
 		pr_err(&ctx->lh, "UDP associate: bind() failed: %s", strerror(-r));
-		__sys_close(fd);
-		fd = -1;
-		rep = GWP_SOCKS5_REP_FAILURE;
-		goto reply;
+		goto out_close;
 	}
 
-	slen = sizeof(relay);
-	r = __sys_getsockname(fd, &relay.sa, &slen);
-	if (r < 0) {
-		pr_err(&ctx->lh, "UDP associate: getsockname(relay) failed: %s",
-			strerror(-r));
-		__sys_close(fd);
-		fd = -1;
-		rep = GWP_SOCKS5_REP_FAILURE;
-		goto reply;
-	}
+	r = udp_sockname(ctx, fd, "relay", &relay);
+	if (r < 0)
+		goto out_close;
 
 	r = udp_client_bnd(ctx, gcp, &relay, &bnd);
-	if (r < 0) {
-		__sys_close(fd);
-		fd = -1;
-		rep = GWP_SOCKS5_REP_FAILURE;
-		goto reply;
-	}
+	if (r < 0)
+		goto out_close;
 
 	udp_pin_declared(gcp, relay.sa.sa_family);
 	gcp->udp_fd = fd;
@@ -7385,21 +7318,26 @@ int gwp_socks5_udp_associate_setup(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 		gcp->idx, gcp->client.fd, fd);
 
 reply:
-	out_len = gcp->target.cap - gcp->target.len;
+	out_len = gwp_conn_buf_room(&gcp->target);
 	r = gwp_socks5_conn_cmd_udp_associate_res(gcp->s5_conn,
 			(rep == GWP_SOCKS5_REP_SUCCESS) ? &bnd : NULL, rep,
-			gcp->target.buf + gcp->target.len, &out_len);
+			gwp_conn_buf_tail(&gcp->target), &out_len);
 	if (r < 0)
 		return r;
-	gcp->target.len += (uint32_t)out_len;
+	gwp_conn_buf_commit(&gcp->target, out_len);
 
 	return (rep == GWP_SOCKS5_REP_SUCCESS) ? 0 : -ECONNREFUSED;
+
+	/* After the return, as the success path falls through into reply. */
+out_close:
+	__sys_close(fd);
+	rep = GWP_SOCKS5_REP_FAILURE;
+	goto reply;
 }
 
 size_t gwp_udp_src_cmsg(const struct gwp_udp_out *out, union gwp_udp_cmsg *cb)
 {
 	const struct gwp_sockaddr *f = out->from;
-	struct cmsghdr *cm = (struct cmsghdr *)(void *)cb->b;
 	struct in_addr a4 = { 0 };
 	size_t len = 0;
 	bool f4, d4;
@@ -7433,9 +7371,7 @@ size_t gwp_udp_src_cmsg(const struct gwp_udp_out *out, union gwp_udp_cmsg *cb)
 		/* With no source, the unspecified one: routing picks it. */
 		memset(&pi, 0, sizeof(pi));
 		if (d4) {
-			pi.ipi6_addr.s6_addr[10] = 0xff;
-			pi.ipi6_addr.s6_addr[11] = 0xff;
-			memcpy(&pi.ipi6_addr.s6_addr[12], &a4, sizeof(a4));
+			set_v4mapped(&pi.ipi6_addr, &a4);
 		} else if (f) {
 			pi.ipi6_addr = f->i6.sin6_addr;
 			/* A link-local source is of its own link. */
@@ -7443,31 +7379,20 @@ size_t gwp_udp_src_cmsg(const struct gwp_udp_out *out, union gwp_udp_cmsg *cb)
 		}
 		if (out->from_ifindex)
 			pi.ipi6_ifindex = out->from_ifindex;
-		cm->cmsg_level = IPPROTO_IPV6;
-		cm->cmsg_type = IPV6_PKTINFO;
-		cm->cmsg_len = CMSG_LEN(sizeof(pi));
-		memcpy(CMSG_DATA(cm), &pi, sizeof(pi));
-		len = CMSG_SPACE(sizeof(pi));
+		len = gwp_cmsg_put(cb->b, 0, IPPROTO_IPV6, IPV6_PKTINFO, &pi,
+				   sizeof(pi));
 	} else {
 		struct in_pktinfo pi;
 
 		memset(&pi, 0, sizeof(pi));
 		pi.ipi_spec_dst = a4;
 		pi.ipi_ifindex = (int)out->from_ifindex;
-		cm->cmsg_level = IPPROTO_IP;
-		cm->cmsg_type = IP_PKTINFO;
-		cm->cmsg_len = CMSG_LEN(sizeof(pi));
-		memcpy(CMSG_DATA(cm), &pi, sizeof(pi));
-		len = CMSG_SPACE(sizeof(pi));
+		len = gwp_cmsg_put(cb->b, 0, IPPROTO_IP, IP_PKTINFO, &pi,
+				   sizeof(pi));
 	}
-	if (out->mark_set) {
-		cm = (struct cmsghdr *)(void *)(cb->b + len);
-		cm->cmsg_level = SOL_SOCKET;
-		cm->cmsg_type = SO_MARK;
-		cm->cmsg_len = CMSG_LEN(sizeof(out->mark));
-		memcpy(CMSG_DATA(cm), &out->mark, sizeof(out->mark));
-		len += CMSG_SPACE(sizeof(out->mark));
-	}
+	if (out->mark_set)
+		len = gwp_cmsg_put(cb->b, len, SOL_SOCKET, SO_MARK, &out->mark,
+				   sizeof(out->mark));
 	return len;
 }
 
@@ -7515,8 +7440,7 @@ int gwp_upstream_udp_dst(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 
 	/* An IPv4 control connection names its address as IPv4. */
 	gwp_socks5_reply_addr_from_sockaddr(&local, &gcp->up_dst);
-	gcp->up_dst.port = relay.sa.sa_family == AF_INET ? relay.i4.sin_port :
-							   relay.i6.sin6_port;
+	gcp->up_dst.port = gwp_sockaddr_port(&relay);
 	return 0;
 }
 
@@ -7527,28 +7451,21 @@ int gwp_upstream_udp_ready(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	struct gwp_udp_up *u = gcp->udp_up;
 	struct gwp_socks5_addr a = *bnd, up, cb;
 	struct gwp_sockaddr relay;
-	socklen_t slen = sizeof(relay);
 	size_t out_len;
 	int r;
 
-	r = __sys_getsockname(gcp->udp_fd, &relay.sa, &slen);
-	if (r < 0) {
-		pr_err(&ctx->lh, "UDP associate: getsockname(relay) failed: %s",
-			strerror(-r));
+	r = udp_sockname(ctx, gcp->udp_fd, "relay", &relay);
+	if (r < 0)
 		return r;
-	}
 
 	/*
 	 * An unspecified BND.ADDR is the server's own address, the one the
 	 * control connection went to (a server bound to the wildcard knows
 	 * no better), with the port it gave.
 	 */
-	if (a.ver == GWP_SOCKS5_ATYP_IPV4 && !memcmp(a.ip4, "\0\0\0\0", 4)) {
-		gwp_socks5_reply_addr_from_sockaddr(&gcp->upstream->addr, &up);
-		memcpy(a.ip6, up.ip6, sizeof(a.ip6));
-		a.ver = up.ver;
-	} else if (a.ver == GWP_SOCKS5_ATYP_IPV6 &&
-		   IN6_IS_ADDR_UNSPECIFIED((const struct in6_addr *)a.ip6)) {
+	if ((a.ver == GWP_SOCKS5_ATYP_IPV4 && !memcmp(a.ip4, "\0\0\0\0", 4)) ||
+	    (a.ver == GWP_SOCKS5_ATYP_IPV6 &&
+	     IN6_IS_ADDR_UNSPECIFIED((const struct in6_addr *)a.ip6))) {
 		gwp_socks5_reply_addr_from_sockaddr(&gcp->upstream->addr, &up);
 		memcpy(a.ip6, up.ip6, sizeof(a.ip6));
 		a.ver = up.ver;
@@ -7680,12 +7597,9 @@ int gwp_handle_conn_state_socks5(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
  */
 static int http_reject_unauthorized(struct gwp_conn_pair *gcp)
 {
-	int r = gwp_http_build_auth_required_reply(gcp->target.buf + gcp->target.len,
-						   gcp->target.cap - gcp->target.len);
-	if (r < 0)
+	if (gwp_http_queue_reply(&gcp->target,
+				 gwp_http_build_auth_required_reply))
 		return -ENOBUFS;
-
-	gcp->target.len += (uint32_t)r;
 	return -EACCES;
 }
 
@@ -7699,12 +7613,8 @@ static int http_reject_unauthorized(struct gwp_conn_pair *gcp)
  */
 static int http_reject_too_large(struct gwp_conn_pair *gcp)
 {
-	int r = gwp_http_build_too_large_reply(gcp->target.buf + gcp->target.len,
-					       gcp->target.cap - gcp->target.len);
-	if (r < 0)
-		return -E2BIG;
-
-	gcp->target.len += (uint32_t)r;
+	/* Whether the reply fits or not, the request is refused as too large. */
+	gwp_http_queue_reply(&gcp->target, gwp_http_build_too_large_reply);
 	return -E2BIG;
 }
 
@@ -7715,12 +7625,9 @@ static int http_reject_too_large(struct gwp_conn_pair *gcp)
  */
 static int http_reject_bad_request(struct gwp_conn_pair *gcp)
 {
-	int r = gwp_http_build_bad_request_reply(gcp->target.buf + gcp->target.len,
-						 gcp->target.cap - gcp->target.len);
-	if (r < 0)
+	if (gwp_http_queue_reply(&gcp->target,
+				 gwp_http_build_bad_request_reply))
 		return -ENOBUFS;
-
-	gcp->target.len += (uint32_t)r;
 	return -EBADMSG;
 }
 
@@ -7732,26 +7639,16 @@ static int http_reject_bad_request(struct gwp_conn_pair *gcp)
  */
 static int http_reject_not_implemented(struct gwp_conn_pair *gcp)
 {
-	int r = gwp_http_build_not_implemented_reply(
-			gcp->target.buf + gcp->target.len,
-			gcp->target.cap - gcp->target.len);
-	if (r < 0)
+	if (gwp_http_queue_reply(&gcp->target,
+				 gwp_http_build_not_implemented_reply))
 		return -ENOBUFS;
-
-	gcp->target.len += (uint32_t)r;
 	return -EOPNOTSUPP;
 }
 
 /* The HTTP 414 reply for a request line that is too long; as the 431. */
 static int http_reject_uri_too_long(struct gwp_conn_pair *gcp)
 {
-	int r = gwp_http_build_uri_too_long_reply(
-			gcp->target.buf + gcp->target.len,
-			gcp->target.cap - gcp->target.len);
-	if (r < 0)
-		return -E2BIG;
-
-	gcp->target.len += (uint32_t)r;
+	gwp_http_queue_reply(&gcp->target, gwp_http_build_uri_too_long_reply);
 	return -E2BIG;
 }
 
@@ -7762,48 +7659,18 @@ static int http_reject_uri_too_long(struct gwp_conn_pair *gcp)
  */
 static int http_answer_options(struct gwp_conn_pair *gcp)
 {
-	int r = gwp_http_build_options_reply(gcp->target.buf + gcp->target.len,
-					     gcp->target.cap - gcp->target.len);
-	if (r < 0)
+	if (gwp_http_queue_reply(&gcp->target,
+				 gwp_http_build_options_reply))
 		return -ENOBUFS;
-
-	gcp->target.len += (uint32_t)r;
 	return -ECANCELED;
 }
 
 static int http_reject_bad_version(struct gwp_conn_pair *gcp)
 {
-	int r = gwp_http_build_bad_version_reply(
-			gcp->target.buf + gcp->target.len,
-			gcp->target.cap - gcp->target.len);
-	if (r < 0)
+	if (gwp_http_queue_reply(&gcp->target,
+				 gwp_http_build_bad_version_reply))
 		return -ENOBUFS;
-
-	gcp->target.len += (uint32_t)r;
 	return -EPROTONOSUPPORT;
-}
-
-/*
- * A port as an HTTP authority carries it: decimal digits only, no sign, no
- * service name, at most 65535.
- */
-static int parse_port(const char *s, uint16_t *port)
-{
-	uint32_t v = 0;
-
-	if (!*s)
-		return -EINVAL;
-
-	for (; *s; s++) {
-		if (*s < '0' || *s > '9')
-			return -EINVAL;
-		v = v * 10 + (uint32_t)(*s - '0');
-		if (v > 65535)
-			return -EINVAL;
-	}
-
-	*port = (uint16_t)v;
-	return 0;
 }
 
 /* Resolve and connect to @host:@port, setting the HTTP connect/DNS state. */
@@ -7817,7 +7684,7 @@ static int http_connect_target(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	 * The resolver takes the port as a number; a port that is not one
 	 * used to reach getaddrinfo() and come back as a 502.
 	 */
-	if (parse_port(port, &p))
+	if (gwp_parse_port(port, &p))
 		return http_reject_bad_request(gcp);
 
 	r = prepare_target_addr_domain(w, gcp, host, p);
@@ -7865,10 +7732,9 @@ static int http_fwd_res_fail(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	gwp_conn_buf_compact(t);
 	t->cap = (uint32_t)w->ctx->cfg.target_buf_size;
 	t->len = from;
-	r = gwp_http_build_bad_gateway_reply(t->buf + t->len, t->cap - t->len);
-	if (r < 0)
+	r = gwp_http_queue_reply(t, gwp_http_build_bad_gateway_reply);
+	if (r)
 		return r;
-	t->len += (uint32_t)r;
 	t->rd_eof = true;
 	return 0;
 }

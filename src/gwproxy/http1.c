@@ -18,48 +18,11 @@
 
 #include <gwproxy/http1.h>
 #include "common.h"
+#include "ascii.h"
 
 static inline size_t min_st(size_t a, size_t b)
 {
 	return (a < b) ? a : b;
-}
-
-/**
- * Checks if a character is a valid 'tchar' as defined in RFC 7230,
- * Section 3.2.6.
- *
- * Reference: https://datatracker.ietf.org/doc/html/rfc7230#section-3.2.6
- *
- * A 'tchar' is any visible (VCHAR) character except delimiters,
- * specifically: "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-"
- * / "." / "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA.
- *
- * @param  c The character to check, represented as an int.
- * @return 1 if the character is a valid 'tchar', 0 otherwise.
- */
-static inline int is_tchar(int c)
-{
-	/* Digits. */
-	if (c >= '0' && c <= '9')
-		return 1;
-
-	/* Uppercase */
-	if (c >= 'A' && c <= 'Z')
-		return 1;
-
-	/* Lowercase */
-	if (c >= 'a' && c <= 'z')
-		return 1;
-
-	/* The 15 extra symbols from the spec */
-	switch (c) {
-	case '!': case '#': case '$': case '%': case '&':
-	case '\'': case '*': case '+': case '-': case '.':
-	case '^': case '_': case '`': case '|': case '~':
-		return 1;
-	default:
-		return 0;
-	}
 }
 
 static inline int is_space(int c)
@@ -80,20 +43,40 @@ static inline int is_vchar(int c)
 	return 0;
 }
 
-/*
- * A byte of a field value: HTAB, SP, VCHAR and obs-text (RFC 9110 Section
- * 5.5). A value is never read as text, only compared with the few names and
- * tokens the proxy knows, so obs-text simply fails to match those. A bare CR,
- * NUL or any other control byte is refused: it could end the line for a peer.
- */
-static inline bool is_field_char(unsigned char c)
-{
-	return c == '\t' || (c >= 0x20 && c != 0x7f);
-}
-
 static inline int is_alpha(int c)
 {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+/*
+ * Step *@off of @buf (@len bytes) past the line end there: LF or CRLF.
+ * Returns 0, -EAGAIN if the buffer ends within it, -EINVAL if there is
+ * none, or -E2BIG if the header grows to its limit.
+ */
+static inline int eat_eol(const struct gwnet_http_hdr_pctx *ctx,
+			  const char *buf, size_t len, size_t *off)
+{
+	if (buf[*off] == '\r') {
+		if (++*off >= len)
+			return -EAGAIN;
+		if (ctx->tot_len + *off >= ctx->max_len)
+			return -E2BIG;
+	}
+
+	if (buf[*off] != '\n')
+		return -EINVAL;
+	++*off;
+	if (ctx->tot_len + *off >= ctx->max_len)
+		return -E2BIG;
+	return 0;
+}
+
+/* The length of @s (@len bytes) without its trailing white space. */
+static inline uint32_t rtrim_len(const char *s, uint32_t len)
+{
+	while (len && is_space(s[len - 1]))
+		len--;
+	return len;
 }
 
 /**
@@ -110,11 +93,8 @@ static inline int is_alpha(int c)
  */
 static bool is_field_merged_list(const char *key, size_t n)
 {
-#define LH(s)	{ s, sizeof(s) - 1 }
-	static const struct {
-		const char	*name;
-		size_t		len;
-	} comma_separated_list_headers[] = {
+#define LH(s)	GWNET_HTTP_NAME(s)
+	static const struct gwnet_http_name comma_separated_list_headers[] = {
 		/* RFC 7231, Section 5.3.2 */
 		LH("Accept"),
 		/* RFC 7231, Section 5.3.3 */
@@ -159,16 +139,10 @@ static bool is_field_merged_list(const char *key, size_t n)
 		LH("WWW-Authenticate"),
 	};
 #undef LH
-	size_t i;
 
-	for (i = 0; i < sizeof(comma_separated_list_headers) /
-			 sizeof(comma_separated_list_headers[0]); i++) {
-		if (n == comma_separated_list_headers[i].len &&
-		    !strncasecmp(key, comma_separated_list_headers[i].name, n))
-			return true;
-	}
-
-	return false;
+	return gwnet_http_name_in(comma_separated_list_headers,
+				  ARRAY_SIZE(comma_separated_list_headers),
+				  key, n);
 }
 
 /**
@@ -186,11 +160,8 @@ static bool is_field_merged_list(const char *key, size_t n)
  */
 static bool is_field_singular(const char *key, size_t n)
 {
-#define LH(s)	{ s, sizeof(s) - 1 }
-	static const struct {
-		const char	*name;
-		size_t		len;
-	} singular_headers[] = {
+#define LH(s)	GWNET_HTTP_NAME(s)
+	static const struct gwnet_http_name singular_headers[] = {
 		LH("Authorization"),
 		LH("Content-Length"),
 		LH("Content-Location"),
@@ -211,16 +182,9 @@ static bool is_field_singular(const char *key, size_t n)
 		LH("User-Agent"),
 	};
 #undef LH
-	size_t i;
 
-	for (i = 0; i < sizeof(singular_headers) /
-			 sizeof(singular_headers[0]); i++) {
-		if (n == singular_headers[i].len &&
-		    !strncasecmp(key, singular_headers[i].name, n))
-			return true;
-	}
-
-	return false;
+	return gwnet_http_name_in(singular_headers,
+				  ARRAY_SIZE(singular_headers), key, n);
 }
 
 static int add_field(struct gwnet_http_hdr_fields *ff, uint32_t koff,
@@ -272,7 +236,7 @@ static int parse_hdr_req_first_line(struct gwnet_http_hdr_pctx *ctx,
 		{ "TRACE",	5, GWNET_HTTP_METHOD_TRACE },
 		{ "CONNECT",	7, GWNET_HTTP_METHOD_CONNECT }
 	};
-	static const size_t nr_methods = sizeof(methods) / sizeof(methods[0]);
+	static const size_t nr_methods = ARRAY_SIZE(methods);
 	size_t i, cmpl, reml, off = 0, len = ctx->len - ctx->off;
 	const char *uri, *qs, *path, *buf = &ctx->buf[ctx->off];
 	uint32_t uri_len, qs_len, path_len;
@@ -308,7 +272,7 @@ static int parse_hdr_req_first_line(struct gwnet_http_hdr_pctx *ctx,
 	 * Any token is taken: the ones not in the table are extension
 	 * methods (WebDAV's PROPFIND, say), GWNET_HTTP_METHOD_OTHER.
 	 */
-	while (is_tchar(buf[off])) {
+	while (gwnet_http_is_tchar((unsigned char)buf[off])) {
 		if (++off >= len)
 			return -EAGAIN;
 		if (ctx->tot_len + off >= ctx->max_len)
@@ -549,11 +513,12 @@ static int parse_hdr_res_first_line(struct gwnet_http_hdr_pctx *ctx,
 				    struct gwnet_http_res_hdr *hdr)
 {
 	size_t off = 0, len = ctx->len - ctx->off, cmpl, reml, i;
-	const char *reason, *buf = &ctx->buf[ctx->off], *p;
+	const char *reason, *buf = &ctx->buf[ctx->off];
 	uint8_t version_code;
 	uint32_t reason_len;
 	char rcode[3];
 	uint16_t code;
+	int r;
 
 	if (!len)
 		return -EAGAIN;
@@ -668,30 +633,12 @@ static int parse_hdr_res_first_line(struct gwnet_http_hdr_pctx *ctx,
 		reason_len++;
 	}
 
-	if (buf[off] == '\r') {
-		if (++off >= len)
-			return -EAGAIN;
-		if (ctx->tot_len + off >= ctx->max_len)
-			return -E2BIG;
-	}
+	r = eat_eol(ctx, buf, len, &off);
+	if (r)
+		return r;
 
-	if (buf[off] != '\n')
-		return -EINVAL;
-	++off;
-	if (ctx->tot_len + off >= ctx->max_len)
-		return -E2BIG;
-
-	if (reason_len) {
-		/*
-		 * Trim the trailing whitespaces from
-		 * the reason phrase.
-		 */
-		p = &reason[reason_len - 1];
-		while (p >= reason && is_space(*p)) {
-			--reason_len;
-			--p;
-		}
-	}
+	/* Trim the trailing whitespaces from the reason phrase. */
+	reason_len = rtrim_len(reason, reason_len);
 
 	hdr->reason = malloc(reason_len + 1);
 	if (!hdr->reason)
@@ -738,7 +685,7 @@ static int parse_hdr_fields(struct gwnet_http_hdr_pctx *ctx,
 		return -EAGAIN;
 
 	while (1) {
-		const char *k, *v, *p;
+		const char *k, *v;
 		uint32_t kl, vl;
 
 		/*
@@ -770,7 +717,7 @@ static int parse_hdr_fields(struct gwnet_http_hdr_pctx *ctx,
 		 *
 		 * After the colon, there may be a space, but it is
 		 * optional. If it exists, it must be followed by
-		 * field value bytes, see is_field_char().
+		 * field value bytes, see gwnet_http_is_field_char().
 		 *
 		 * The value may contain trailing space characters,
 		 * they must be trimmed.
@@ -789,7 +736,7 @@ static int parse_hdr_fields(struct gwnet_http_hdr_pctx *ctx,
 			if (buf[off] == ':')
 				break;
 
-			if (!is_tchar(buf[off]))
+			if (!gwnet_http_is_tchar((unsigned char)buf[off]))
 				return -EINVAL;
 
 			kl++;
@@ -821,7 +768,7 @@ static int parse_hdr_fields(struct gwnet_http_hdr_pctx *ctx,
 			if (c == '\r' || c == '\n')
 				break;
 
-			if (!is_field_char((unsigned char)c))
+			if (!gwnet_http_is_field_char((unsigned char)c))
 				return -EINVAL;
 
 			vl++;
@@ -833,29 +780,14 @@ static int parse_hdr_fields(struct gwnet_http_hdr_pctx *ctx,
 				return -E2BIG;
 		}
 
-		if (buf[off] == '\r') {
-			if (++off >= len)
-				return -EAGAIN;
-			if (ctx->tot_len + off >= ctx->max_len)
-				return -E2BIG;
-		}
+		r = eat_eol(ctx, buf, len, &off);
+		if (r)
+			return r;
 
-		if (buf[off] != '\n')
-			return -EINVAL;
-		++off;
-		if (ctx->tot_len + off >= ctx->max_len)
-			return -E2BIG;
-
-		if (vl) {
-			/*
-			 * Trim trailing whitespaces from the value.
-			 */
-			p = &v[vl - 1];
-			while (p >= v && is_space(*p)) {
-				--vl;
-				--p;
-			}
-		}
+		/*
+		 * Trim trailing whitespaces from the value.
+		 */
+		vl = rtrim_len(v, vl);
 
 		if (ctx->nr_fields >= ctx->max_fields)
 			return -E2BIG;
@@ -1111,15 +1043,8 @@ static int add_field(struct gwnet_http_hdr_fields *ff, uint32_t koff,
 		return -EEXIST;
 
 	if (idx < 0 || !is_field_merged_list(k, klen)) {
-		if (ff->nr == ff->cap) {
-			size_t cap = ff->cap ? ff->cap * 2 : 16;
-
-			f = realloc(ff->ff, cap * sizeof(*f));
-			if (!f)
-				return -ENOMEM;
-			ff->ff = f;
-			ff->cap = cap;
-		}
+		if (GWP_GROW_ARRAY(ff->ff, ff->nr, ff->cap, 16) < 0)
+			return -ENOMEM;
 
 		f = &ff->ff[ff->nr++];
 		f->koff = koff;
@@ -1195,23 +1120,13 @@ void gwnet_http_body_pctx_free(struct gwnet_http_body_pctx *ctx)
 	memset(ctx, 0, sizeof(*ctx));
 }
 
-static int is_xdigit(int c)
-{
-	if (c >= '0' && c <= '9')
-		return 1;
-	if (c >= 'A' && c <= 'F')
-		return 1;
-	if (c >= 'a' && c <= 'f')
-		return 1;
-	return 0;
-}
-
 static int parse_chunked_len(struct gwnet_http_body_pctx *ctx)
 {
 	size_t len = ctx->len - ctx->off, off = 0, i = 0;
 	const char *buf = &ctx->buf[ctx->off];
 	uint64_t decoded_len = 0;
-	char tmp_buf[17], *e, c;
+	char c;
+	int d;
 
 	if (!len)
 		return -EAGAIN;
@@ -1223,11 +1138,13 @@ static int parse_chunked_len(struct gwnet_http_body_pctx *ctx)
 		if (i >= 16)
 			return -EINVAL;
 
-		c = buf[off];
-		if (!is_xdigit(c))
+		d = gwp_hex_val((unsigned char)buf[off]);
+		if (d < 0)
 			break;
 
-		tmp_buf[i++] = c;
+		/* At most 16 digits, so the value always fits. */
+		decoded_len = decoded_len << 4 | (uint64_t)d;
+		i++;
 		off++;
 	}
 
@@ -1262,12 +1179,6 @@ static int parse_chunked_len(struct gwnet_http_body_pctx *ctx)
 			break;
 		}
 	}
-
-	tmp_buf[i] = '\0';
-	errno = 0;
-	decoded_len = strtoull(tmp_buf, &e, 16);
-	if (errno || e == tmp_buf || *e != '\0')
-		return -EINVAL;
 
 	ctx->off += off;
 	ctx->tot_len_raw += off;
@@ -1464,6 +1375,96 @@ do {									\
 #define REQ_PATH_EQ(h, s)	span_eq(gwnet_http_req_uri(h), (h)->path_len, s)
 #define REQ_QS_EQ(h, s)		span_eq(gwnet_http_req_qs(h), (h)->qs_len, s)
 
+/*
+ * Start a parse of the @len bytes at @buf into @hdr, with a size limit of
+ * @max_len (zero for the parser's default), and return what the parser
+ * returns.
+ */
+static int req_parse_buf(struct gwnet_http_hdr_pctx *ctx,
+			 struct gwnet_http_req_hdr *hdr, const char *buf,
+			 size_t len, uint64_t max_len)
+{
+	int r;
+
+	r = gwnet_http_hdr_pctx_init(ctx);
+	assert(!r);
+	ctx->buf = buf;
+	ctx->len = len;
+	ctx->max_len = max_len;
+	return gwnet_http_req_hdr_parse(ctx, hdr);
+}
+
+/* The same for a response header. */
+static int res_parse_buf(struct gwnet_http_hdr_pctx *ctx,
+			 struct gwnet_http_res_hdr *hdr, const char *buf,
+			 size_t len, uint64_t max_len)
+{
+	int r;
+
+	r = gwnet_http_hdr_pctx_init(ctx);
+	assert(!r);
+	ctx->buf = buf;
+	ctx->len = len;
+	ctx->max_len = max_len;
+	return gwnet_http_res_hdr_parse(ctx, hdr);
+}
+
+/*
+ * Parse @buf and check that the parser refuses it with @ret and, unless
+ * @want_err is negative, with ctx.err set to @want_err. A macro, not a
+ * function, so that a failed assert names the test and the line that made
+ * the check.
+ */
+#define REQ_EXPECT_FAIL(buf, len, ret, want_err)			\
+do {									\
+	struct gwnet_http_hdr_pctx __c;					\
+	struct gwnet_http_req_hdr __h;					\
+	int __e = (want_err);						\
+	int __r;							\
+									\
+	__r = req_parse_buf(&__c, &__h, (buf), (len), 0);		\
+	assert(__r == (ret));						\
+	if (__e >= 0)							\
+		assert(__c.err == __e);					\
+	gwnet_http_req_hdr_free(&__h);					\
+	gwnet_http_hdr_pctx_free(&__c);					\
+} while (0)
+
+/* The same for a response header. */
+#define RES_EXPECT_FAIL(buf, len, ret, want_err)			\
+do {									\
+	struct gwnet_http_hdr_pctx __c;					\
+	struct gwnet_http_res_hdr __h;					\
+	int __e = (want_err);						\
+	int __r;							\
+									\
+	__r = res_parse_buf(&__c, &__h, (buf), (len), 0);		\
+	assert(__r == (ret));						\
+	if (__e >= 0)							\
+		assert(__c.err == __e);					\
+	gwnet_http_res_hdr_free(&__h);					\
+	gwnet_http_hdr_pctx_free(&__c);					\
+} while (0)
+
+/*
+ * Start a chunked body parse of the @len bytes at @buf into @dst, with a
+ * size limit of @max_len (zero for the parser's default), and return what
+ * the parser returns.
+ */
+static int body_parse_buf(struct gwnet_http_body_pctx *ctx, const char *buf,
+			  size_t len, uint64_t max_len, char *dst,
+			  size_t dst_len)
+{
+	int r;
+
+	r = gwnet_http_body_pctx_init(ctx);
+	assert(!r);
+	ctx->buf = buf;
+	ctx->len = len;
+	ctx->max_len = max_len;
+	return gwnet_http_body_parse_chunked(ctx, dst, dst_len);
+}
+
 static void test_req_hdr_simple(void)
 {
 	static const char buf[] =
@@ -1478,11 +1479,7 @@ static void test_req_hdr_simple(void)
 	struct gwnet_http_req_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
@@ -1511,11 +1508,7 @@ static void test_req_hdr_absolute_form(void)
 	struct gwnet_http_req_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
 	assert(hdr.method == GWNET_HTTP_METHOD_GET);
@@ -1537,19 +1530,8 @@ static void test_req_hdr_bare_target_rejected(void)
 		"Host: example.com\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_req_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_req_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	REQ_EXPECT_FAIL(buf, len, -EINVAL, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -1568,11 +1550,7 @@ static void test_res_hdr_simple(void)
 	struct gwnet_http_res_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
+	r = res_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
@@ -1602,11 +1580,7 @@ static void test_req_hdr_query_string(void)
 	struct gwnet_http_req_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
@@ -1630,11 +1604,7 @@ static void test_req_hdr_query_string_empty(void)
 	struct gwnet_http_req_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
@@ -1664,18 +1634,15 @@ static void test_req_hdr_query_string_multi_qmark(void)
 		{ "GET /a?b?c HTTP/1.1\r\nHost: e\r\n\r\n",	"/a?b?c", "/a",	"b?c" },
 		{ "OPTIONS ?? HTTP/1.1\r\nHost: e\r\n\r\n",	"??",	"",	"?" },
 	};
-	static const size_t nr = sizeof(cases) / sizeof(cases[0]);
+	static const size_t nr = ARRAY_SIZE(cases);
 	struct gwnet_http_hdr_pctx ctx;
 	struct gwnet_http_req_hdr hdr;
 	size_t i;
 	int r;
 
 	for (i = 0; i < nr; i++) {
-		r = gwnet_http_hdr_pctx_init(&ctx);
-		assert(!r);
-		ctx.buf = cases[i].req;
-		ctx.len = strlen(cases[i].req);
-		r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+		r = req_parse_buf(&ctx, &hdr, cases[i].req,
+				  strlen(cases[i].req), 0);
 		assert(!r);
 		assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
 		assert(REQ_URI_EQ(&hdr, cases[i].uri));
@@ -1694,18 +1661,8 @@ static void test_req_hdr_invalid_req_line_sp(void)
 		"Host: example.com\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_req_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	gwnet_http_req_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	REQ_EXPECT_FAIL(buf, len, -EINVAL, -1);
 	PRTEST_OK();
 }
 
@@ -1717,18 +1674,8 @@ static void test_req_hdr_invalid_res_status_line_sp(void)
 		"Server: gwhttpd\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_res_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	gwnet_http_res_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	RES_EXPECT_FAIL(buf, len, -EINVAL, -1);
 	PRTEST_OK();
 }
 
@@ -1739,19 +1686,8 @@ static void test_req_hdr_invalid_uri_chars(void)
 		"Host: example.com\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_req_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_req_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	REQ_EXPECT_FAIL(buf, len, -EINVAL, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -1763,19 +1699,8 @@ static void test_req_hdr_invalid_uri_chars2(void)
 		"Invalid-Header: \r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_req_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_req_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	REQ_EXPECT_FAIL(buf, len, -EINVAL, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -1815,12 +1740,9 @@ static void test_req_hdr_invalid_method(void)
 	size_t i;
 	int r;
 
-	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-		r = gwnet_http_hdr_pctx_init(&ctx);
-		assert(!r);
-		ctx.buf = cases[i].line;
-		ctx.len = strlen(cases[i].line);
-		r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		r = req_parse_buf(&ctx, &hdr, cases[i].line,
+				  strlen(cases[i].line), 0);
 		assert(r == cases[i].ret);
 		if (!r) {
 			assert(hdr.method == cases[i].code);
@@ -1842,19 +1764,9 @@ static void test_req_hdr_invalid_version(void)
 		"Host: example.com\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_req_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-	assert(r == -EPROTONOSUPPORT);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_req_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	REQ_EXPECT_FAIL(buf, len, -EPROTONOSUPPORT,
+			GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -1865,19 +1777,8 @@ static void test_res_hdr_invalid_version(void)
 		"Server: gwhttpd\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_res_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_res_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	RES_EXPECT_FAIL(buf, len, -EINVAL, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -1899,11 +1800,7 @@ static void test_req_hdr_trim_whitespaces(void)
 	struct gwnet_http_req_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
@@ -1943,11 +1840,7 @@ static void test_res_hdr_trim_whitespaces(void)
 	struct gwnet_http_res_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
+	r = res_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
@@ -1991,11 +1884,7 @@ static void test_req_hdr_field_value_bytes(void)
 	size_t i;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = good;
-	ctx.len = sizeof(good) - 1;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, good, sizeof(good) - 1, 0);
 	assert(!r);
 	ASSERT_HDRF(&hdr.fields, 0, "Host", "\xc3\xa9");
 	ASSERT_HDRF(&hdr.fields, 1, "X-A", "\x80\t\xff x");
@@ -2003,26 +1892,11 @@ static void test_req_hdr_field_value_bytes(void)
 	gwnet_http_req_hdr_free(&hdr);
 	gwnet_http_hdr_pctx_free(&ctx);
 
-	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-		r = gwnet_http_hdr_pctx_init(&ctx);
-		assert(!r);
-		ctx.buf = bad[i];
-		ctx.len = strlen(bad[i]);
-		r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-		assert(r == -EINVAL);
-		gwnet_http_req_hdr_free(&hdr);
-		gwnet_http_hdr_pctx_free(&ctx);
-	}
+	for (i = 0; i < ARRAY_SIZE(bad); i++)
+		REQ_EXPECT_FAIL(bad[i], strlen(bad[i]), -EINVAL, -1);
 
 	/* A NUL does not end a value either; strlen() would not reach it. */
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = nul;
-	ctx.len = sizeof(nul) - 1;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	gwnet_http_req_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	REQ_EXPECT_FAIL(nul, sizeof(nul) - 1, -EINVAL, -1);
 	PRTEST_OK();
 }
 
@@ -2038,11 +1912,7 @@ static void test_req_hdr_invalid_duplicate_fields(void)
 	struct gwnet_http_req_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(r == -EEXIST);
 	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
 	/* The first value is left as it was. */
@@ -2061,19 +1931,8 @@ static void test_res_hdr_invalid_duplicate_fields(void)
 		"Content-Length: 2\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_res_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
-	assert(r == -EEXIST);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_res_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	RES_EXPECT_FAIL(buf, len, -EEXIST, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -2100,11 +1959,7 @@ static void test_req_hdr_duplicate_fields_kept(void)
 	const char *v;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(hdr.fields.nr == 6);
 	ASSERT_HDRF(&hdr.fields, 0, "X-Forwarded-For", "1.1.1.1");
@@ -2127,19 +1982,8 @@ static void test_req_hdr_invalid_space_before_colon(void)
 		"Host : example.com\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_req_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_req_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	REQ_EXPECT_FAIL(buf, len, -EINVAL, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -2151,19 +1995,8 @@ static void test_res_hdr_invalid_space_before_colon(void)
 		"Date    : Mon, 01 Jan 1999 00:00:00 GMT\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_res_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_res_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	RES_EXPECT_FAIL(buf, len, -EINVAL, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -2187,21 +2020,9 @@ static void test_req_hdr_invalid_lone_cr(void)
 	};
 	size_t i;
 
-	for (i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
-		struct gwnet_http_hdr_pctx ctx;
-		struct gwnet_http_req_hdr hdr;
-		int r;
-
-		r = gwnet_http_hdr_pctx_init(&ctx);
-		assert(!r);
-		ctx.buf = bufs[i];
-		ctx.len = strlen(bufs[i]);
-		r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-		assert(r == -EINVAL);
-		assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-		gwnet_http_req_hdr_free(&hdr);
-		gwnet_http_hdr_pctx_free(&ctx);
-	}
+	for (i = 0; i < ARRAY_SIZE(bufs); i++)
+		REQ_EXPECT_FAIL(bufs[i], strlen(bufs[i]), -EINVAL,
+				GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -2221,11 +2042,7 @@ static void test_req_hdr_duplicate_fields_merged_into_comma(void)
 	struct gwnet_http_req_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
@@ -2275,11 +2092,7 @@ static void test_req_hdr_duplicate_fields_interleaved(void)
 	memcpy(buf + len, "\r\n", 2);
 	len += 2;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(hdr.fields.nr == 3);
@@ -2308,11 +2121,7 @@ static void test_res_hdr_duplicate_fields_merged_into_comma(void)
 	struct gwnet_http_res_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
+	r = res_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
@@ -2354,11 +2163,7 @@ static void test_req_hdr_duplicate_fields_empty_value(void)
 	struct gwnet_http_req_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
@@ -2395,11 +2200,7 @@ static void test_res_hdr_duplicate_fields_empty_value(void)
 	struct gwnet_http_res_hdr hdr;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
+	r = res_parse_buf(&ctx, &hdr, buf, len, 0);
 	assert(!r);
 	assert(ctx.off == len);
 	assert(ctx.state == GWNET_HTTP_HDR_PARSE_ST_DONE);
@@ -2427,19 +2228,8 @@ static void test_req_hdr_invalid_field_val_chars(void)
 		"Invalid-Header: \x01\x02\x03\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_req_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_req_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	REQ_EXPECT_FAIL(buf, len, -EINVAL, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -2451,19 +2241,8 @@ static void test_res_hdr_invalid_field_val_chars(void)
 		"Invalid-Header: \x01\x02\x03\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_res_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_res_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	RES_EXPECT_FAIL(buf, len, -EINVAL, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -2475,19 +2254,8 @@ static void test_req_hdr_invalid_field_key_chars(void)
 		"Invalid-Header\x01\x02\x03: value\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_req_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_req_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	REQ_EXPECT_FAIL(buf, len, -EINVAL, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -2499,19 +2267,8 @@ static void test_res_hdr_invalid_field_key_chars(void)
 		"Invalid-Header\x01\x02\x03: value\r\n"
 		"\r\n";
 	static const size_t len = sizeof(buf) - 1;
-	struct gwnet_http_hdr_pctx ctx;
-	struct gwnet_http_res_hdr hdr;
-	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
-	assert(r == -EINVAL);
-	assert(ctx.err == GWNET_HTTP_HDR_ERR_MALFORMED);
-	gwnet_http_res_hdr_free(&hdr);
-	gwnet_http_hdr_pctx_free(&ctx);
+	RES_EXPECT_FAIL(buf, len, -EINVAL, GWNET_HTTP_HDR_ERR_MALFORMED);
 	PRTEST_OK();
 }
 
@@ -2673,12 +2430,7 @@ static void test_req_hdr_oversized(void)
 	size_t i;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	ctx.max_len = sizeof(buf) - 1;
-	r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+	r = req_parse_buf(&ctx, &hdr, buf, len, len);
 	assert(!r);
 	assert(ctx.err == GWNET_HTTP_HDR_ERR_NONE);
 	assert(ctx.off == len);
@@ -2695,12 +2447,7 @@ static void test_req_hdr_oversized(void)
 	gwnet_http_hdr_pctx_free(&ctx);
 
 	for (i = 1; i <= (sizeof(buf) - 2); i++) {
-		r = gwnet_http_hdr_pctx_init(&ctx);
-		assert(!r);
-		ctx.buf = buf;
-		ctx.len = len;
-		ctx.max_len = i;
-		r = gwnet_http_req_hdr_parse(&ctx, &hdr);
+		r = req_parse_buf(&ctx, &hdr, buf, len, i);
 		/*
 		 * Past the method, a limit that the request line runs into
 		 * is told apart from one the fields do (414 against 431).
@@ -2735,12 +2482,7 @@ static void test_res_hdr_oversized(void)
 	size_t i;
 	int r;
 
-	r = gwnet_http_hdr_pctx_init(&ctx);
-	assert(!r);
-	ctx.buf = buf;
-	ctx.len = len;
-	ctx.max_len = sizeof(buf) - 1;
-	r = gwnet_http_res_hdr_parse(&ctx, &hdr);
+	r = res_parse_buf(&ctx, &hdr, buf, len, len);
 	assert(!r);
 	assert(ctx.err == GWNET_HTTP_HDR_ERR_NONE);
 	assert(ctx.off == len);
@@ -2757,12 +2499,7 @@ static void test_res_hdr_oversized(void)
 	gwnet_http_hdr_pctx_free(&ctx);
 
 	for (i = 1; i <= (sizeof(buf) - 2); i++) {
-		r = gwnet_http_hdr_pctx_init(&ctx);
-		assert(!r);
-		ctx.buf = buf;
-		ctx.len = len;
-		ctx.max_len = i;
-		r = gwnet_http_res_hdr_parse(&ctx, &hdr);
+		r = res_parse_buf(&ctx, &hdr, buf, len, i);
 		assert(r == -E2BIG);
 		assert(ctx.err == GWNET_HTTP_HDR_ERR_TOO_LONG);
 		gwnet_http_res_hdr_free(&hdr);
@@ -2783,12 +2520,7 @@ static void test_body_chunked_simple(void)
 	struct gwnet_http_body_pctx ctx;
 	int r;
 
-	r = gwnet_http_body_pctx_init(&ctx);
-	assert(!r);
-
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_body_parse_chunked(&ctx, NULL, 0);
+	r = body_parse_buf(&ctx, buf, len, 0, NULL, 0);
 	assert(!r);
 	assert(ctx.state == GWNET_HTTP_BODY_PARSE_ST_CHK_DONE);
 	assert(ctx.tot_len == strlen("Hello"));
@@ -2812,12 +2544,7 @@ static void test_body_chunked_multiple_chunks(void)
 	size_t dst_len = sizeof(dst);
 	int r;
 
-	r = gwnet_http_body_pctx_init(&ctx);
-	assert(!r);
-
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_body_parse_chunked(&ctx, dst, dst_len);
+	r = body_parse_buf(&ctx, buf, len, 0, dst, dst_len);
 	assert(!r);
 	assert(ctx.state == GWNET_HTTP_BODY_PARSE_ST_CHK_DONE);
 	assert(ctx.tot_len == strlen("Hello World"));
@@ -2836,12 +2563,7 @@ static void test_body_chunked_empty(void)
 	struct gwnet_http_body_pctx ctx;
 	int r;
 
-	r = gwnet_http_body_pctx_init(&ctx);
-	assert(!r);
-
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_body_parse_chunked(&ctx, NULL, 0);
+	r = body_parse_buf(&ctx, buf, len, 0, NULL, 0);
 	assert(!r);
 	assert(ctx.state == GWNET_HTTP_BODY_PARSE_ST_CHK_DONE);
 	assert(ctx.tot_len == 0);
@@ -2869,12 +2591,7 @@ static void test_body_chunked_multiple_various_lengths(void)
 	size_t dst_len = sizeof(dst) - 1;
 	int r;
 
-	r = gwnet_http_body_pctx_init(&ctx);
-	assert(!r);
-
-	ctx.buf = buf;
-	ctx.len = len;
-	r = gwnet_http_body_parse_chunked(&ctx, dst, dst_len);
+	r = body_parse_buf(&ctx, buf, len, 0, dst, dst_len);
 	assert(!r);
 	assert(ctx.state == GWNET_HTTP_BODY_PARSE_ST_CHK_DONE);
 	assert(ctx.tot_len == strlen("1234567890HelloABCDEFGHIJWorld"));
@@ -2899,13 +2616,7 @@ static void test_body_chunked_dst_buffer_too_small(void)
 	size_t dst_len = sizeof(dst) - 1;
 	int r;
 
-	r = gwnet_http_body_pctx_init(&ctx);
-	assert(!r);
-
-	ctx.buf = buf;
-	ctx.len = len;
-
-	r = gwnet_http_body_parse_chunked(&ctx, dst, dst_len);
+	r = body_parse_buf(&ctx, buf, len, 0, dst, dst_len);
 	assert(r == -ENOBUFS);
 	assert(ctx.state == GWNET_HTTP_BODY_PARSE_ST_CHK_DATA);
 	assert(ctx.tot_len == 2);
@@ -3035,13 +2746,7 @@ static void test_body_chunked_oversized(void)
 	size_t i;
 	int r;
 
-	r = gwnet_http_body_pctx_init(&ctx);
-	assert(!r);
-
-	ctx.buf = buf;
-	ctx.len = len;
-	ctx.max_len = sizeof(buf) - 1;
-	r = gwnet_http_body_parse_chunked(&ctx, dst, dst_len);
+	r = body_parse_buf(&ctx, buf, len, len, dst, dst_len);
 	assert(!r);
 	assert(ctx.state == GWNET_HTTP_BODY_PARSE_ST_CHK_DONE);
 	assert(ctx.tot_len == strlen("Hello World"));
@@ -3050,12 +2755,7 @@ static void test_body_chunked_oversized(void)
 	gwnet_http_body_pctx_free(&ctx);
 
 	for (i = 1; i <= (sizeof(buf) - 2); i++) {
-		r = gwnet_http_body_pctx_init(&ctx);
-		assert(!r);
-		ctx.buf = buf;
-		ctx.len = len;
-		ctx.max_len = i;
-		r = gwnet_http_body_parse_chunked(&ctx, dst, dst_len);
+		r = body_parse_buf(&ctx, buf, len, i, dst, dst_len);
 		assert(r == -E2BIG);
 		assert(ctx.err == GWNET_HTTP_BODY_ERR_TOO_LONG);
 		gwnet_http_body_pctx_free(&ctx);

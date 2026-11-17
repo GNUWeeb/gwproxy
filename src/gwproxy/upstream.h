@@ -9,7 +9,12 @@
  * either (a policy refusal, a generic error). Only the first kind should count
  * against the upstream's health.
  *
- * Also how an upstream URL names its host, for TLS (gwp_upstream_url_host()).
+ * Also how an upstream URL is written: its schemes (gwp_upstream_scheme()),
+ * its credentials (gwp_upstream_split_creds()), how it names its host, for
+ * TLS (gwp_upstream_url_host()), and which host names it may give
+ * (gwp_upstream_name_ok(), with gwp_dns_name_ok() for any DNS name). The
+ * --upstream-proxy parser and the ACL's check of a pool server's URL share
+ * these, so they take the same URLs.
  *
  * Self-contained (libc only) so it can be unit-tested alone.
  */
@@ -19,6 +24,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <arpa/inet.h>
 
@@ -205,6 +211,76 @@ gwp_upstream_fail_class_str(enum gwp_upstream_fail_class c)
 	}
 }
 
+enum {
+	GWP_UPSTREAM_SOCKS5	= 0,
+	GWP_UPSTREAM_HTTP	= 1,
+};
+
+/* What an upstream URL's scheme says about the proxy it names. */
+struct gwp_upstream_scheme {
+	const char	*prefix;	/* "socks5://" and so on */
+	uint8_t		len;		/* strlen(@prefix) */
+	uint8_t		type;		/* GWP_UPSTREAM_SOCKS5 / HTTP */
+	bool		remote_dns;	/* the proxy resolves the target */
+	bool		use_tls;	/* TLS to the proxy */
+	uint16_t	def_port;	/* when the URL names none */
+};
+
+/*
+ * The longest user name and password an upstream URL or auth file may give:
+ * SOCKS5 user/password authentication (RFC 1929) has a length byte for each.
+ */
+#define GWP_UPSTREAM_CRED_MAX	255
+
+/* The room for what follows an upstream URL's scheme, NUL included. */
+#define GWP_UPSTREAM_REST_MAX	512
+
+/*
+ * The scheme @url starts with, and *@rest set to what follows it; NULL when
+ * it is none of socks5://, socks5h://, http:// and https://.
+ */
+static inline const struct gwp_upstream_scheme *
+gwp_upstream_scheme(const char *url, const char **rest)
+{
+	static const struct gwp_upstream_scheme schemes[] = {
+		{ "socks5h://",	10, GWP_UPSTREAM_SOCKS5, true,  false, 1080 },
+		{ "socks5://",	9,  GWP_UPSTREAM_SOCKS5, false, false, 1080 },
+		/* The HTTP proxy resolves the CONNECT host. */
+		{ "https://",	8,  GWP_UPSTREAM_HTTP,   true,  true,  8080 },
+		{ "http://",	7,  GWP_UPSTREAM_HTTP,   true,  false, 8080 },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(schemes) / sizeof(schemes[0]); i++) {
+		if (!strncmp(url, schemes[i].prefix, schemes[i].len)) {
+			*rest = url + schemes[i].len;
+			return &schemes[i];
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Find the credentials in @rest, an upstream URL after its scheme: the
+ * "user[:pass]" before its last '@', the password after the first ':' in it.
+ * Returns false when there is no '@'; otherwise sets *@at to the '@', and
+ * *@ul and *@pl to the lengths of the user name at @rest and of the password
+ * at @rest + *@ul + 1 (0 when there is none). Nothing is checked or copied.
+ */
+static inline bool gwp_upstream_split_creds(const char *rest, const char **at,
+					    size_t *ul, size_t *pl)
+{
+	const char *colon;
+
+	*at = strrchr(rest, '@');
+	if (!*at)
+		return false;
+	colon = memchr(rest, ':', (size_t)(*at - rest));
+	*ul = colon ? (size_t)(colon - rest) : (size_t)(*at - rest);
+	*pl = colon ? (size_t)(*at - colon - 1) : 0;
+	return true;
+}
+
 /*
  * The host of an upstream URL's "host[:port]" or "[v6addr]:port", without the
  * port and the brackets: the name a TLS upstream's certificate must carry.
@@ -238,6 +314,85 @@ static inline int gwp_upstream_url_host(const char *hostport, char *out,
 	*is_ip = inet_pton(AF_INET, out, addr) == 1 ||
 		 inet_pton(AF_INET6, out, addr) == 1;
 	return 0;
+}
+
+/*
+ * Whether the first @n characters of @host, any trailing root dot already
+ * left out of @n, spell a DNS name: 1 to 253 characters in non-empty labels
+ * of letters, digits, '-' and '_', separated by dots. With @ldh, no label
+ * may start or end with a '-' either. Both the upstream proxy's host and a
+ * client-requested one are checked by it, each with its own rule for '-'.
+ */
+static inline bool gwp_dns_name_ok(const char *host, size_t n, bool ldh)
+{
+	size_t label = 0, i;
+	char c, prev = '.';
+
+	/*
+	 * At most 253 characters, 254 with the root's dot: on the wire a name
+	 * takes a length byte per label and the root's zero, two more than its
+	 * text without that dot, and may not exceed 255 octets (RFC 1035
+	 * 2.3.4). A longer one can never resolve, so it is malformed, whichever
+	 * resolver would look it up.
+	 */
+	if (!n || n > 253)
+		return false;
+
+	for (i = 0; i < n; i++) {
+		c = host[i];
+		if (c == '.') {
+			if (!label || (ldh && prev == '-'))
+				return false;
+			label = 0;
+		} else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			   (c >= '0' && c <= '9') || c == '_' ||
+			   (c == '-' && (label || !ldh))) {
+			label++;
+		} else {
+			return false;
+		}
+		/*
+		 * A label's length byte leaves room for 63 octets (RFC 1035
+		 * 2.3.4): a longer one can never resolve either.
+		 */
+		if (label > 63)
+			return false;
+		prev = c;
+	}
+
+	return label && !(ldh && prev == '-');
+}
+
+/*
+ * Whether @host, an upstream URL's host as gwp_upstream_url_host() copies it
+ * out, is worth resolving when it is no address literal: a DNS name of labels
+ * of 1 to 63 letters, digits, '-' and '_', none at either end of a label with
+ * a '-', and one trailing dot, which is dropped from @host. A name of digits
+ * and dots only is an IPv4 address in one of the forms inet_aton() takes
+ * ("127.1" too), which is stored in *@a4, with *@is_v4 set; one that does
+ * not parse, such as "999.999.1.1", is refused, where a resolver would look
+ * it up as a name. --upstream-proxy and the ACL's pool servers share it, so
+ * an ACL file cannot load a server that its connections would refuse.
+ */
+static inline bool gwp_upstream_name_ok(char *host, struct in_addr *a4,
+					bool *is_v4)
+{
+	size_t n = strlen(host);
+
+	*is_v4 = false;
+	if (n > 1 && host[n - 1] == '.')
+		host[--n] = '\0';
+	if (!n || n > 253)
+		return false;
+
+	if (strspn(host, "0123456789.") == n) {
+		if (!inet_aton(host, a4))
+			return false;
+		*is_v4 = true;
+		return true;
+	}
+
+	return gwp_dns_name_ok(host, n, true);
 }
 
 #endif /* GWP_UPSTREAM_H */

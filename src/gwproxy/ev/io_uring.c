@@ -577,6 +577,31 @@ static void get_gcp_io(struct gwp_conn_pair *gcp, struct io_uring_sqe *s)
 	get_gcp(gcp);
 }
 
+/*
+ * Tag request @s with the pair and its selector @ev_bit, and take the pair
+ * reference the request holds until it completes. For requests that are not
+ * I/O on one of the pair's sockets; those use iou_own_sqe_io().
+ */
+static inline void iou_own_sqe(struct io_uring_sqe *s,
+			       struct gwp_conn_pair *gcp, uint64_t ev_bit)
+{
+	io_uring_sqe_set_data(s, gcp);
+	s->user_data |= ev_bit;
+	get_gcp(gcp);
+}
+
+/*
+ * As iou_own_sqe(), for I/O on one of the pair's sockets: the request is
+ * counted against that socket too (get_gcp_io()).
+ */
+static inline void iou_own_sqe_io(struct io_uring_sqe *s,
+				  struct gwp_conn_pair *gcp, uint64_t ev_bit)
+{
+	io_uring_sqe_set_data(s, gcp);
+	s->user_data |= ev_bit;
+	get_gcp_io(gcp, s);
+}
+
 static bool put_gcp(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
 	int x = gcp->ref_cnt--;
@@ -623,17 +648,6 @@ static bool put_gcp(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	return true;
 }
 
-static bool has_inflight_attempt(const struct gwp_conn_pair *gcp)
-{
-	uint8_t i;
-
-	for (i = 0; i < GWP_MAX_CONN_CAND; i++) {
-		if (gcp->attempt_fd[i] >= 0)
-			return true;
-	}
-	return false;
-}
-
 /*
  * Start one connect attempt to gcp->target_addr, which the caller has already
  * selected and had the ACL approve. The socket goes into attempt slot @slot and
@@ -647,7 +661,6 @@ static int start_connect_attempt(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	struct gwp_ctx *ctx = w->ctx;
 	struct gwp_sockaddr *ca;
 	struct io_uring_sqe *s;
-	socklen_t addr_len;
 	int fd;
 
 	/* Plain forwarding, see gwp_target_is_self(). */
@@ -676,16 +689,9 @@ static int start_connect_attempt(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	if (!gcp->upstream)
 		ca = &gcp->attempt_addr[slot];
 
-	if (ca->sa.sa_family == AF_INET)
-		addr_len = sizeof(struct sockaddr_in);
-	else
-		addr_len = sizeof(struct sockaddr_in6);
-
 	s = get_sqe_nofail(w);
-	io_uring_prep_connect(s, fd, &ca->sa, addr_len);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_TARGET_ATTEMPT + ((uint64_t)slot << 48ull);
-	get_gcp(gcp);
+	io_uring_prep_connect(s, fd, &ca->sa, gwp_sockaddr_len(ca));
+	iou_own_sqe(s, gcp, gwp_ev_bit_attempt(slot));
 	pr_dbg(&ctx->lh,
 		"Prepared connect attempt %u (fd=%d, addr=%s, idx=%u, ref_cnt=%d)",
 		slot, fd, ip_to_str(ca), gcp->idx, gcp->ref_cnt);
@@ -695,8 +701,8 @@ static int start_connect_attempt(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 static struct io_uring_sqe *prep_recv_target(struct gwp_wrk *w,
 					     struct gwp_conn_pair *gcp)
 {
-	size_t len = gcp->target.cap - gcp->target.len;
-	char *buf = gcp->target.buf + gcp->target.len;
+	size_t len = gwp_conn_buf_room(&gcp->target);
+	char *buf = gwp_conn_buf_tail(&gcp->target);
 	int fd = gcp->target.fd;
 	struct io_uring_sqe *s;
 
@@ -707,6 +713,21 @@ static struct io_uring_sqe *prep_recv_target(struct gwp_wrk *w,
 	 */
 	if (gcp->target_rx)
 		return NULL;
+
+	/*
+	 * Never while the upstream handshake runs: its own requests take
+	 * turns on target.buf (up_tx), and a forwarding recv armed beside them
+	 * would race the handshake's recv and take the upstream's reply for
+	 * payload. No path gets here then, since nothing reads the client
+	 * during the handshake, so no send to it completes but a failure
+	 * reply's; this keeps it so if that changes.
+	 */
+	if (unlikely(gwp_in_upstream_hs(gcp))) {
+		pr_err(&w->ctx->lh,
+		       "BUG: target recv asked for during the upstream handshake (idx=%u, state=%d)",
+		       gcp->idx, gcp->conn_state);
+		return NULL;
+	}
 
 	s = get_sqe_nofail(w);
 #ifdef CONFIG_HTTPS
@@ -736,10 +757,8 @@ static struct io_uring_sqe *prep_recv_target(struct gwp_wrk *w,
 	} else
 #endif
 		io_uring_prep_recv(s, fd, buf, len, MSG_NOSIGNAL);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_TARGET_RECV;
+	iou_own_sqe_io(s, gcp, EV_BIT_IOU_TARGET_RECV);
 	gcp->target_rx = true;
-	get_gcp_io(gcp, s);
 	pr_dbg(&w->ctx->lh,
 		"Prepared recv for target fd=%d, len=%zu, buf=%p, ref_cnt=%d",
 		fd, len, buf, gcp->ref_cnt);
@@ -749,8 +768,8 @@ static struct io_uring_sqe *prep_recv_target(struct gwp_wrk *w,
 static int __prep_recv_client(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 			      uint64_t ev_bit)
 {
-	size_t len = gcp->client.cap - gcp->client.len;
-	char *buf = gcp->client.buf + gcp->client.len;
+	size_t len = gwp_conn_buf_room(&gcp->client);
+	char *buf = gwp_conn_buf_tail(&gcp->client);
 	int fd = gcp->client.fd;
 	struct io_uring_sqe *s;
 
@@ -770,9 +789,7 @@ static int __prep_recv_client(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 
 	s = get_sqe_nofail(w);
 	io_uring_prep_recv(s, fd, buf, len, MSG_NOSIGNAL);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= ev_bit;
-	get_gcp_io(gcp, s);
+	iou_own_sqe_io(s, gcp, ev_bit);
 	pr_dbg(&w->ctx->lh,
 		"Prepared recv for client fd=%d, len=%zu, buf=%p, ref_cnt=%d",
 		fd, len, buf, gcp->ref_cnt);
@@ -806,9 +823,7 @@ static struct io_uring_sqe *prep_send_target(struct gwp_wrk *w,
 #else
 	io_uring_prep_send(s, fd, buf, len, MSG_NOSIGNAL);
 #endif
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_TARGET_SEND;
-	get_gcp_io(gcp, s);
+	iou_own_sqe_io(s, gcp, EV_BIT_IOU_TARGET_SEND);
 	pr_dbg(&w->ctx->lh,
 		"Prepared send for target fd=%d, len=%zu, buf=%p, ref_cnt=%d",
 		fd, len, buf, gcp->ref_cnt);
@@ -839,10 +854,8 @@ static struct io_uring_sqe *__prep_send_client(struct gwp_wrk *w,
 #else
 	io_uring_prep_send(s, fd, buf, len, MSG_NOSIGNAL);
 #endif
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_CLIENT_SEND;
+	iou_own_sqe_io(s, gcp, EV_BIT_IOU_CLIENT_SEND);
 	gcp->client_tx = true;
-	get_gcp_io(gcp, s);
 	pr_dbg(&w->ctx->lh,
 		"Prepared send for client fd=%d, len=%zu, buf=%p, ref_cnt=%d",
 		fd, len, buf, gcp->ref_cnt);
@@ -867,25 +880,12 @@ static struct io_uring_sqe *prep_send_client(struct gwp_wrk *w,
 	return __prep_send_client(w, gcp);
 }
 
-/*
- * The precise clock, not the coarse one of gwp_now_ms(): this is compared
- * with when a kernel timer fired, and the coarse clock lags the one the
- * kernel times io_uring timeouts with by up to a tick.
- */
-static uint64_t iou_now_ms(void)
-{
-	struct timespec t;
-
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (uint64_t)t.tv_sec * 1000ull + (uint64_t)t.tv_nsec / 1000000ull;
-}
-
 static struct io_uring_sqe *prep_timer_target(struct gwp_wrk *w,
 					      struct gwp_conn_pair *gcp,
 					      int sec)
 {
 	struct io_uring_sqe *s = get_sqe_nofail(w);
-	uint64_t now = iou_now_ms(), due = now + (uint64_t)sec * 1000ull;
+	uint64_t now = gwp_mono_ms(), due = now + (uint64_t)sec * 1000ull;
 
 	/*
 	 * The timeout runs from its submission, which is later, so it never
@@ -897,9 +897,7 @@ static struct io_uring_sqe *prep_timer_target(struct gwp_wrk *w,
 	gcp->ts.tv_nsec = 0;
 	gcp->ts.tv_sec = sec;
 	io_uring_prep_timeout(s, &gcp->ts, 0, 0);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_TIMER;
-	get_gcp(gcp);
+	iou_own_sqe(s, gcp, EV_BIT_IOU_TIMER);
 	gcp->nr_timers_armed++;
 	pr_dbg(&w->ctx->lh,
 		"Prepared timer for target fd=%d, ts=%lld.%09lld, ref_cnt=%d",
@@ -933,9 +931,7 @@ static void prep_timer_del_target(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	 */
 	gcp->tmr_due = 0;
 	io_uring_prep_timeout_remove(s, EV_BIT_IOU_TIMER | PTR_TO_U64(gcp), 0);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_TIMER_DEL;
-	get_gcp(gcp);
+	iou_own_sqe(s, gcp, EV_BIT_IOU_TIMER_DEL);
 	pr_dbg(&w->ctx->lh,
 		"Prepared del timer for target fd=%d, ref_cnt=%d",
 		gcp->target.fd, gcp->ref_cnt);
@@ -961,9 +957,7 @@ static void prep_client_watch(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 
 	s = get_sqe_nofail(w);
 	io_uring_prep_poll_multishot(s, gcp->client.fd, POLLRDHUP);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_CLIENT_WATCH;
-	get_gcp_io(gcp, s);
+	iou_own_sqe_io(s, gcp, EV_BIT_IOU_CLIENT_WATCH);
 	gcp->client_watch = true;
 }
 
@@ -975,9 +969,7 @@ static void prep_client_watch_del(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	gcp->client_watch = false;
 
 	io_uring_prep_poll_remove(s, EV_BIT_IOU_CLIENT_WATCH | PTR_TO_U64(gcp));
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_CLIENT_WATCH_DEL;
-	get_gcp(gcp);
+	iou_own_sqe(s, gcp, EV_BIT_IOU_CLIENT_WATCH_DEL);
 }
 
 static void prep_attempt_timer_del(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
@@ -991,9 +983,7 @@ static void prep_attempt_timer_del(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	io_uring_prep_timeout_remove(s,
 				     EV_BIT_IOU_ATTEMPT_TIMER | PTR_TO_U64(gcp),
 				     0);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_ATTEMPT_TIMER_DEL;
-	get_gcp(gcp);
+	iou_own_sqe(s, gcp, EV_BIT_IOU_ATTEMPT_TIMER_DEL);
 	gcp->attempt_timer_armed = false;
 }
 
@@ -1018,29 +1008,24 @@ static void __arm_attempt_timer(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 
 	s = get_sqe_nofail(w);
 	io_uring_prep_timeout(s, &gcp->ats, 0, 0);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_ATTEMPT_TIMER;
-	get_gcp(gcp);
+	iou_own_sqe(s, gcp, EV_BIT_IOU_ATTEMPT_TIMER);
 	gcp->attempt_timer_armed = true;
 	pr_dbg(&ctx->lh,
 		"Prepared attempt timer (idx=%u, ts=%lld.%09lld, ref_cnt=%d)",
 		gcp->idx, gcp->ats.tv_sec, gcp->ats.tv_nsec, gcp->ref_cnt);
 }
 
-static void arm_attempt_timer(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
+/* Arm the delay after which the next candidate joins the race, if any. */
+static int arm_attempt_timer(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
-	struct gwp_ctx *ctx = w->ctx;
+	int ms;
 
 	if (gcp->attempt_timer_armed)
-		return;
-	if (gcp->next_cand >= gcp->nr_cand)
-		return;			/* nothing left to start */
-	if (ctx->cfg.connect_attempt_delay <= 0)
-		return;			/* racing disabled: fall back only */
-	if (gcp->upstream)
-		return;			/* one proxy, nothing to race */
-
-	__arm_attempt_timer(w, gcp, ctx->cfg.connect_attempt_delay);
+		return 0;
+	ms = gwp_conn_race_delay_ms(w->ctx, gcp);
+	if (ms)
+		__arm_attempt_timer(w, gcp, ms);
+	return 0;
 }
 
 /* How long a connect waits for a free descriptor before it tries again, in ms. */
@@ -1065,7 +1050,7 @@ static bool wait_for_fd(struct gwp_wrk *w, struct gwp_conn_pair *gcp, int err)
 		return false;
 	if (gcp->prot_type != GWP_PROT_TYPE_NONE)
 		return false;
-	if (has_inflight_attempt(gcp) || gcp->attempt_timer_armed)
+	if (gwp_has_inflight_attempt(gcp) || gcp->attempt_timer_armed)
 		return false;
 
 	if (!(gcp->flags & GWP_CONN_FLAG_FD_WAIT)) {
@@ -1081,6 +1066,19 @@ static bool wait_for_fd(struct gwp_wrk *w, struct gwp_conn_pair *gcp, int err)
 }
 
 /*
+ * Cancel every request in flight on @fd, one of the pair's sockets, with a
+ * request tagged @ev_bit that holds a pair reference until it completes.
+ */
+static void prep_cancel_fd_gcp(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
+			       int fd, uint64_t ev_bit)
+{
+	struct io_uring_sqe *s = get_sqe_nofail(w);
+
+	io_uring_prep_cancel_fd(s, fd, IORING_ASYNC_CANCEL_ALL);
+	iou_own_sqe(s, gcp, ev_bit);
+}
+
+/*
  * Retire an attempt socket that is not going to be the winner. The fd is not
  * closed here: its connect is still in flight and io_uring holds a reference to
  * the file, so the close is queued from the cancelled completion instead (see
@@ -1090,21 +1088,55 @@ static bool wait_for_fd(struct gwp_wrk *w, struct gwp_conn_pair *gcp, int err)
 static void cancel_attempt(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 			   uint8_t slot)
 {
-	struct io_uring_sqe *s = get_sqe_nofail(w);
-
-	io_uring_prep_cancel_fd(s, gcp->attempt_fd[slot],
-				IORING_ASYNC_CANCEL_ALL);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_ATTEMPT_CANCEL;
-	get_gcp(gcp);
+	prep_cancel_fd_gcp(w, gcp, gcp->attempt_fd[slot],
+			   EV_BIT_IOU_ATTEMPT_CANCEL);
 	pr_dbg(&w->ctx->lh, "Cancelling losing attempt %u (fd=%d, idx=%u)",
 		slot, gcp->attempt_fd[slot], gcp->idx);
+}
+
+/* Cancel the connect of every attempt still in the race. */
+static void cancel_attempts(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
+{
+	uint8_t i;
+
+	for (i = 0; i < GWP_MAX_CONN_CAND; i++) {
+		if (gcp->attempt_fd[i] >= 0)
+			cancel_attempt(w, gcp, i);
+	}
+}
+
+/*
+ * Give up on the race: cancel the connects of the attempts still in it, and
+ * the attempt timeout. Their sockets are first marked to be reset on close
+ * where a cut stream must be seen (gwp_conn_pair_abort_attempts()).
+ */
+static void retire_attempts(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
+{
+	gwp_conn_pair_abort_attempts(gcp);
+	cancel_attempts(w, gcp);
+	prep_attempt_timer_del(w, gcp);
+}
+
+/*
+ * Give up on a lookup still pending, or its reference would hold the pair
+ * and its descriptors until the name resolves, past the protocol timeout, and
+ * the resolver would run it for nobody. The resolver frees the entry from here
+ * on. The caller must hold a reference of its own, so this put does not free
+ * the pair. On this loop @gde is always the live member of the union:
+ * --raw-dns is refused here.
+ */
+static void cancel_lookup(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
+{
+	if (gcp->gde) {
+		gwp_dns_entry_cancel(gcp->gde);
+		gcp->gde = NULL;
+		put_gcp(w, gcp);
+	}
 }
 
 static void shutdown_gcp(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
 	struct gwp_ctx *ctx = w->ctx;
-	struct io_uring_sqe *s;
 	uint8_t i;
 
 	if (gcp->flags & GWP_CONN_FLAG_IS_CANCEL)
@@ -1119,12 +1151,7 @@ static void shutdown_gcp(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	 * Their sockets are closed as those completions come in, ahead of
 	 * gwp_free_conn_pair(), so a cut stream has to be seen to here.
 	 */
-	gwp_conn_pair_abort_attempts(gcp);
-	for (i = 0; i < GWP_MAX_CONN_CAND; i++) {
-		if (gcp->attempt_fd[i] >= 0)
-			cancel_attempt(w, gcp, i);
-	}
-	prep_attempt_timer_del(w, gcp);
+	retire_attempts(w, gcp);
 
 	/*
 	 * The protocol and connect timeouts hold a reference too. Left armed,
@@ -1151,48 +1178,27 @@ static void shutdown_gcp(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	if (gcp->target.fd >= 0 && gcp->nr_ops_target) {
 		pr_dbg(&ctx->lh, "Cancelling target I/O (fd=%d, nr=%u)",
 		       gcp->target.fd, gcp->nr_ops_target);
-		s = get_sqe_nofail(w);
-		io_uring_prep_cancel_fd(s, gcp->target.fd, IORING_ASYNC_CANCEL_ALL);
-		io_uring_sqe_set_data(s, gcp);
-		s->user_data |= EV_BIT_IOU_TARGET_CANCEL;
-		get_gcp(gcp);
+		prep_cancel_fd_gcp(w, gcp, gcp->target.fd,
+				   EV_BIT_IOU_TARGET_CANCEL);
 	}
 
 	if (gcp->client.fd >= 0 && gcp->nr_ops_client) {
 		pr_dbg(&ctx->lh, "Cancelling client I/O (fd=%d, nr=%u)",
 		       gcp->client.fd, gcp->nr_ops_client);
-		s = get_sqe_nofail(w);
-		io_uring_prep_cancel_fd(s, gcp->client.fd, IORING_ASYNC_CANCEL_ALL);
-		io_uring_sqe_set_data(s, gcp);
-		s->user_data |= EV_BIT_IOU_CLIENT_CANCEL;
-		get_gcp(gcp);
+		prep_cancel_fd_gcp(w, gcp, gcp->client.fd,
+				   EV_BIT_IOU_CLIENT_CANCEL);
 	}
 
 	if (gcp->udp_fd >= 0 && gcp->nr_ops_udp) {
 		pr_dbg(&ctx->lh, "Cancelling UDP relay (fd=%d, nr=%u)",
 		       gcp->udp_fd, gcp->nr_ops_udp);
-		s = get_sqe_nofail(w);
-		io_uring_prep_cancel_fd(s, gcp->udp_fd, IORING_ASYNC_CANCEL_ALL);
-		io_uring_sqe_set_data(s, gcp);
-		s->user_data |= EV_BIT_IOU_UDP_CANCEL;
-		get_gcp(gcp);
+		prep_cancel_fd_gcp(w, gcp, gcp->udp_fd, EV_BIT_IOU_UDP_CANCEL);
 	}
 
 	gcp->flags |= GWP_CONN_FLAG_IS_CANCEL;
 
-	/*
-	 * Give up on a lookup still pending, or its reference would hold the
-	 * pair and its descriptors until the name resolves, past the protocol
-	 * timeout, and the resolver would run it for nobody. The resolver frees
-	 * the entry from here on. The caller holds a reference of its own, so
-	 * this put does not free the pair. On this loop @gde is always the live
-	 * member of the union: --raw-dns is refused here.
-	 */
-	if (gcp->gde) {
-		gwp_dns_entry_cancel(gcp->gde);
-		gcp->gde = NULL;
-		put_gcp(w, gcp);
-	}
+	/* The caller holds a reference of its own (cancel_lookup()). */
+	cancel_lookup(w, gcp);
 }
 
 static int prep_recv_client_prot(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
@@ -1223,9 +1229,37 @@ static void prep_send_client_cipher(struct gwp_wrk *w, struct gwp_conn_pair *gcp
 
 	io_uring_prep_send(s, gcp->client.fd, t->tx + t->tx_sent,
 			   t->tx_len - t->tx_sent, MSG_NOSIGNAL);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= ev_bit;
-	get_gcp_io(gcp, s);
+	iou_own_sqe_io(s, gcp, ev_bit);
+}
+
+/*
+ * Encrypt as much of @src as @ssl's engine takes, dropping what it took from
+ * @src. Stops at the first write the engine refuses: the ciphertext it holds
+ * must drain first.
+ */
+static inline void iou_tls_encrypt(struct gwp_ssl *ssl, struct gwp_conn *src)
+{
+	while (src->len) {
+		size_t consumed = 0;
+		int sr = gwp_ssl_write(ssl, src->buf, src->len, &consumed);
+
+		if (sr != GWP_SSL_OK || !consumed)
+			break;
+		gwp_conn_buf_advance(src, consumed);
+	}
+}
+
+/*
+ * Take the next ciphertext @ssl's engine has to send into @t's tx scratch.
+ * Returns whether there is any.
+ */
+static inline bool tls_cipher_next(struct gwp_iou_tls *t, struct gwp_ssl *ssl)
+{
+	int n = gwp_ssl_bio_read(ssl, t->tx, sizeof(t->tx));
+
+	t->tx_len = (n > 0) ? (uint32_t)n : 0;
+	t->tx_sent = 0;
+	return t->tx_len > 0;
 }
 
 /*
@@ -1239,7 +1273,6 @@ static void send_client_tls(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
 	struct gwp_iou_tls *t = gcp->tls_io;
 	struct gwp_ssl *ssl = gcp->client.tls;
-	int n;
 
 	/*
 	 * The tx scratch is still being sent. Its completion
@@ -1249,19 +1282,7 @@ static void send_client_tls(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	if (t->tx_sent < t->tx_len)
 		return;
 
-	while (gcp->target.len) {
-		size_t consumed = 0;
-		int sr = gwp_ssl_write(ssl, gcp->target.buf, gcp->target.len,
-				       &consumed);
-
-		if (sr == GWP_SSL_OK) {
-			gwp_conn_buf_advance(&gcp->target, consumed);
-			if (!consumed)
-				break;
-		} else {
-			break;	/* ciphertext must drain first */
-		}
-	}
+	iou_tls_encrypt(ssl, &gcp->target);
 
 	/*
 	 * The proxy's last reply to the client is all in the engine now: its
@@ -1273,11 +1294,7 @@ static void send_client_tls(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 		t->closing = true;
 	}
 
-	n = gwp_ssl_bio_read(ssl, t->tx, sizeof(t->tx));
-	t->tx_len = (n > 0) ? (uint32_t)n : 0;
-	t->tx_sent = 0;
-
-	if (t->tx_len)
+	if (tls_cipher_next(t, ssl))
 		prep_send_client_cipher(w, gcp, EV_BIT_IOU_CLIENT_SEND);
 	else if (gcp->target.fd >= 0 && !target_rx_done(gcp))
 		prep_recv_target(w, gcp);
@@ -1299,19 +1316,20 @@ static int tls_forward_pump(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	int sr;
 
 	do {
-		size_t space = c->cap - c->len, got = 0;
+		size_t space = gwp_conn_buf_room(c), got = 0;
 		uint32_t from = c->len;
 
 		sr = GWP_SSL_WANT_READ;
 		if (space) {
-			sr = gwp_ssl_read(c->tls, c->buf + c->len, space, &got);
+			sr = gwp_ssl_read(c->tls, gwp_conn_buf_tail(c), space,
+					  &got);
 			if (sr == GWP_SSL_ERROR)
 				return -EIO;
 			if (sr == GWP_SSL_OK && got == 0) {	/* clean close_notify */
 				c->rd_eof = true;
 				return iou_forward_progress(w, gcp);
 			}
-			c->len += (uint32_t)got;
+			gwp_conn_buf_commit(c, got);
 		}
 
 		if (gwp_http_fwd_active(gcp)) {
@@ -1359,21 +1377,13 @@ static void prep_send_target_cipher(struct gwp_wrk *w, struct gwp_conn_pair *gcp
 
 	io_uring_prep_send(s, gcp->target.fd, t->tx + t->tx_sent,
 			   t->tx_len - t->tx_sent, MSG_NOSIGNAL);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= ev_bit;
-	get_gcp_io(gcp, s);
+	iou_own_sqe_io(s, gcp, ev_bit);
 }
 
 /* Take the next ciphertext the target's engine has to send into the scratch. */
 static bool target_cipher_next(struct gwp_conn_pair *gcp)
 {
-	struct gwp_iou_tls *t = gcp->up_tls_io;
-	int n;
-
-	n = gwp_ssl_bio_read(gcp->target.tls, t->tx, sizeof(t->tx));
-	t->tx_len = (n > 0) ? (uint32_t)n : 0;
-	t->tx_sent = 0;
-	return t->tx_len > 0;
+	return tls_cipher_next(gcp->up_tls_io, gcp->target.tls);
 }
 
 /*
@@ -1395,15 +1405,8 @@ static void send_target_tls(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	if (t->tx_sent < t->tx_len)
 		return;
 
-	while (t->tx_fwd && gcp->client.len) {
-		size_t consumed = 0;
-		int sr = gwp_ssl_write(gcp->target.tls, gcp->client.buf,
-				       gcp->client.len, &consumed);
-
-		if (sr != GWP_SSL_OK || !consumed)
-			break;
-		gwp_conn_buf_advance(&gcp->client, consumed);
-	}
+	if (t->tx_fwd)
+		iou_tls_encrypt(gcp->target.tls, &gcp->client);
 
 	if (target_cipher_next(gcp))
 		prep_send_target_cipher(w, gcp, EV_BIT_IOU_TARGET_SEND);
@@ -1425,12 +1428,13 @@ static int target_tls_pump(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	int sr;
 
 	for (;;) {
-		size_t space = c->cap - c->len, got = 0;
+		size_t space = gwp_conn_buf_room(c), got = 0;
 		uint32_t from = c->len;
 
 		sr = GWP_SSL_WANT_READ;
 		if (space && gwp_ssl_rx_more(c->tls)) {
-			sr = gwp_ssl_read(c->tls, c->buf + c->len, space, &got);
+			sr = gwp_ssl_read(c->tls, gwp_conn_buf_tail(c), space,
+					  &got);
 			if (sr == GWP_SSL_ERROR) {
 				if (!c->len)
 					return -EIO;
@@ -1438,7 +1442,7 @@ static int target_tls_pump(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 			} else if (sr == GWP_SSL_OK && !got) {
 				c->rd_eof = true;	/* close_notify */
 			}
-			c->len += (uint32_t)got;
+			gwp_conn_buf_commit(c, got);
 		}
 
 		if (gwp_http_fwd_active(gcp) && (c->len > from || c->rd_eof)) {
@@ -1641,8 +1645,8 @@ again:
 
 	while (c->len < c->cap) {
 		got = 0;
-		sr = gwp_ssl_read(c->tls, c->buf + c->len, c->cap - c->len,
-				  &got);
+		sr = gwp_ssl_read(c->tls, gwp_conn_buf_tail(c),
+				  gwp_conn_buf_room(c), &got);
 		if (sr == GWP_SSL_ERROR)
 			return -EIO;
 		if (!got) {
@@ -1654,7 +1658,7 @@ again:
 			c->rd_eof = sr == GWP_SSL_OK;
 			break;
 		}
-		c->len += (uint32_t)got;
+		gwp_conn_buf_commit(c, got);
 	}
 
 	if (gcp->conn_state == CONN_STATE_SOCKS5_UDP_ASSOCIATE && c->len)
@@ -1716,7 +1720,7 @@ static int tls_hs_step(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
 	struct gwp_iou_tls *t = gcp->tls_io;
 	struct gwp_ssl *ssl = gcp->client.tls;
-	int hs, n;
+	int hs;
 
 	hs = gwp_ssl_handshake(ssl);
 	if (hs == GWP_SSL_ERROR) {
@@ -1727,23 +1731,14 @@ static int tls_hs_step(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 		 * looked at. Nothing else uses the scratch at this point, since
 		 * a handshake step only runs once the last flight has gone out.
 		 */
-		n = gwp_ssl_bio_read(ssl, t->tx, sizeof(t->tx));
-		if (n > 0) {
-			t->tx_len = (uint32_t)n;
-			t->tx_sent = 0;
+		if (tls_cipher_next(t, ssl))
 			prep_send_client_cipher(w, gcp, EV_BIT_IOU_TLS_HS_SEND);
-		}
 		return -ECONNRESET;
 	}
 
-	if (gwp_ssl_bio_pending(ssl) > 0) {
-		n = gwp_ssl_bio_read(ssl, t->tx, sizeof(t->tx));
-		t->tx_len = (n > 0) ? (uint32_t)n : 0;
-		t->tx_sent = 0;
-		if (t->tx_len) {
-			prep_send_client_cipher(w, gcp, EV_BIT_IOU_TLS_HS_SEND);
-			return 0;
-		}
+	if (gwp_ssl_bio_pending(ssl) > 0 && tls_cipher_next(t, ssl)) {
+		prep_send_client_cipher(w, gcp, EV_BIT_IOU_TLS_HS_SEND);
+		return 0;
 	}
 
 	if (hs == GWP_SSL_OK)
@@ -1801,9 +1796,7 @@ static void prep_tls_detect(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	gcp->conn_state = CONN_STATE_TLS_DETECT;
 	io_uring_prep_recv(s, gcp->client.fd, gcp->client.buf, 1,
 			   MSG_PEEK | MSG_NOSIGNAL);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_TLS_DETECT;
-	get_gcp_io(gcp, s);
+	iou_own_sqe_io(s, gcp, EV_BIT_IOU_TLS_DETECT);
 }
 
 static int handle_ev_tls_detect(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
@@ -1967,16 +1960,7 @@ static int __handle_ev_accept(struct gwp_wrk *w, struct io_uring_cqe *cqe)
 		return fd;
 	}
 
-	if (!gwp_ctx_acl_client_allowed(ctx, &w->iou->accept_addr,
-					GWP_ACL_PROTO_TCP)) {
-		gwp_wrk_acl_denied(w, &w->iou->accept_addr);
-		prep_close(w, fd);
-		return 0;
-	}
-
-	/* --max-conns-per-ip: before anything is read or set up. */
-	if (unlikely(ctx->iplim) &&
-	    !gwp_ctx_iplim_get(w, &w->iou->accept_addr)) {
+	if (!gwp_wrk_admit_client(w, &w->iou->accept_addr)) {
 		prep_close(w, fd);
 		return 0;
 	}
@@ -2086,12 +2070,7 @@ static int handle_ev_accept(struct gwp_wrk *w, struct io_uring_cqe *cqe)
 		 * handle_accept_error().
 		 */
 		if (r == -EMFILE || r == -ENFILE || r == -ENOMEM) {
-			if (!w->accept_is_stopped) {
-				w->accept_is_stopped = true;
-				pr_warn(&w->ctx->lh,
-					"Too many open files, pausing accept (tidx=%u)",
-					w->idx);
-			}
+			gwp_wrk_accept_paused(w, r, &w->accept_is_stopped);
 			arm_accept_retry(w);
 			return 0;
 		}
@@ -2107,12 +2086,7 @@ static int handle_ev_accept(struct gwp_wrk *w, struct io_uring_cqe *cqe)
 		 */
 		if (cqe->res < 0 &&
 		    (r == -ENOBUFS || r == -EPERM || r == -EACCES)) {
-			if (!w->accept_is_stopped) {
-				w->accept_is_stopped = true;
-				pr_warn(&w->ctx->lh,
-					"Failed to accept new connection: %s, pausing accept (tidx=%u)",
-					strerror(-r), w->idx);
-			}
+			gwp_wrk_accept_paused(w, r, &w->accept_is_stopped);
 			arm_accept_retry(w);
 			return 0;
 		}
@@ -2143,11 +2117,8 @@ static int handle_ev_accept(struct gwp_wrk *w, struct io_uring_cqe *cqe)
 		return 0;
 	}
 
-	if (unlikely(w->accept_is_stopped)) {
-		w->accept_is_stopped = false;
-		pr_info(&w->ctx->lh, "Resumed accepting new connections (tidx=%u)",
-			w->idx);
-	}
+	if (unlikely(w->accept_is_stopped))
+		gwp_wrk_accept_resumed(w, &w->accept_is_stopped);
 
 	arm_accept(w);
 	return 0;
@@ -2179,15 +2150,7 @@ static struct io_uring_sqe *prep_upstream_send(struct gwp_wrk *w,
 	 * from the scratch; handle_ev_upstream_s5() sends the rest.
 	 */
 	if (target_is_tls(gcp)) {
-		while (gcp->target.len) {
-			size_t consumed = 0;
-			int sr = gwp_ssl_write(gcp->target.tls, gcp->target.buf,
-					       gcp->target.len, &consumed);
-
-			if (sr != GWP_SSL_OK || !consumed)
-				break;
-			gwp_conn_buf_advance(&gcp->target, consumed);
-		}
+		iou_tls_encrypt(gcp->target.tls, &gcp->target);
 		target_cipher_next(gcp);
 		prep_send_target_cipher(w, gcp, EV_BIT_IOU_UPSTREAM_S5);
 		return NULL;
@@ -2198,17 +2161,15 @@ static struct io_uring_sqe *prep_upstream_send(struct gwp_wrk *w,
 
 	io_uring_prep_send(s, gcp->target.fd, gcp->target.buf, gcp->target.len,
 			   MSG_NOSIGNAL);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_UPSTREAM_S5;
-	get_gcp_io(gcp, s);
+	iou_own_sqe_io(s, gcp, EV_BIT_IOU_UPSTREAM_S5);
 	return s;
 }
 
 static struct io_uring_sqe *prep_upstream_recv(struct gwp_wrk *w,
 					       struct gwp_conn_pair *gcp)
 {
-	size_t len = gcp->target.cap - gcp->target.len;
-	char *buf = gcp->target.buf + gcp->target.len;
+	size_t len = gwp_conn_buf_room(&gcp->target);
+	char *buf = gwp_conn_buf_tail(&gcp->target);
 	struct io_uring_sqe *s;
 
 #ifdef CONFIG_HTTPS
@@ -2222,9 +2183,7 @@ static struct io_uring_sqe *prep_upstream_recv(struct gwp_wrk *w,
 
 	s = get_sqe_nofail(w);
 	io_uring_prep_recv(s, gcp->target.fd, buf, len, MSG_NOSIGNAL);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_UPSTREAM_S5;
-	get_gcp_io(gcp, s);
+	iou_own_sqe_io(s, gcp, EV_BIT_IOU_UPSTREAM_S5);
 	return s;
 }
 
@@ -2242,10 +2201,7 @@ static int udp_up_iou_finish(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
 	prep_timer_del_target(w, gcp);
 	prep_client_watch_del(w, gcp);
-	gcp->up_tx = false;
-	gcp->is_target_alive = true;
-	gcp->conn_state = CONN_STATE_SOCKS5_UDP_ASSOCIATE;
-	gwp_conn_upstream_up(gcp);
+	gwp_conn_upstream_established(gcp, CONN_STATE_SOCKS5_UDP_ASSOCIATE);
 	gcp->client.len = 0;
 	prep_send_client(w, gcp);
 #ifdef CONFIG_HTTPS
@@ -2265,7 +2221,6 @@ static int udp_up_iou_finish(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 /* The upstream tunnel is up (reply already spliced); start forwarding. */
 static int upstream_iou_finish(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
-	struct gwp_ctx *ctx = w->ctx;
 	int r;
 
 	if (gcp->flags & GWP_CONN_FLAG_UDP_UP)
@@ -2274,18 +2229,13 @@ static int upstream_iou_finish(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	prep_timer_del_target(w, gcp);
 	prep_client_watch_del(w, gcp);
 	arm_idle_timer(w, gcp);
-	gcp->up_tx = false;
-	gcp->is_target_alive = true;
-	gcp->conn_state = CONN_STATE_FORWARDING;
-	gwp_conn_upstream_up(gcp);
+	gwp_conn_upstream_established(gcp, CONN_STATE_FORWARDING);
 
 	r = gwp_http_fwd_begin(w, gcp);
 	if (r)
 		return r;
 
-	pr_info(&ctx->lh, "Upstream tunnel established (idx=%u, ca=%s, dst=%s)",
-		gcp->idx, ip_to_str(&gcp->client_addr),
-		gwp_upstream_dst_str(gcp));
+	gwp_log_upstream_established(w, gcp);
 
 	/* Start forwarding. */
 	if (gcp->target.len)
@@ -2434,7 +2384,8 @@ static int upstream_tls_rx(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 
 	while (c->len < c->cap) {
 		got = 0;
-		sr = gwp_ssl_read(c->tls, c->buf + c->len, c->cap - c->len, &got);
+		sr = gwp_ssl_read(c->tls, gwp_conn_buf_tail(c),
+				  gwp_conn_buf_room(c), &got);
 		if (sr == GWP_SSL_ERROR) {
 			gwp_upstream_tls_rx_fail(w, gcp);
 			return -EPROTO;
@@ -2444,7 +2395,7 @@ static int upstream_tls_rx(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 				c->rd_eof = true;
 			break;
 		}
-		c->len += (uint32_t)got;
+		gwp_conn_buf_commit(c, got);
 	}
 	return 0;
 }
@@ -2499,18 +2450,6 @@ static bool client_send_busy(struct gwp_conn_pair *gcp)
 }
 
 /*
- * Connected to the upstream proxy, but the handshake with it has not begun:
- * finish_target_connect() left that to the completion of a client send.
- */
-static bool upstream_start_held(struct gwp_conn_pair *gcp)
-{
-	int cs = gcp->conn_state;
-
-	return gcp->upstream && gcp->target.fd >= 0 &&
-	       (cs == CONN_STATE_SOCKS5_CONNECT || cs == CONN_STATE_HTTP_CONNECT);
-}
-
-/*
  * Answer the client that its request timed out (SOCKS5 REP 0x06, HTTP 504),
  * by @err, the timer's -ETIME.
  *
@@ -2547,8 +2486,6 @@ static void timeout_reply(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
  */
 static bool upstream_tmo(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
-	struct io_uring_sqe *s;
-
 	if (!gwp_in_upstream_hs(gcp) || !gcp->nr_ops_target)
 		return false;
 #ifdef CONFIG_HTTPS
@@ -2559,11 +2496,7 @@ static bool upstream_tmo(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 		return true;
 
 	gcp->flags |= GWP_CONN_FLAG_UP_TMO_WAIT;
-	s = get_sqe_nofail(w);
-	io_uring_prep_cancel_fd(s, gcp->target.fd, IORING_ASYNC_CANCEL_ALL);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_UPSTREAM_CANCEL;
-	get_gcp(gcp);
+	prep_cancel_fd_gcp(w, gcp, gcp->target.fd, EV_BIT_IOU_UPSTREAM_CANCEL);
 	pr_dbg(&w->ctx->lh,
 	       "Cancelling the upstream handshake before the timeout reply (idx=%u, fd=%d)",
 	       gcp->idx, gcp->target.fd);
@@ -2635,7 +2568,7 @@ static int handle_ev_upstream_s5(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 
 	/* A reply recv completed. */
 	if (r > 0)
-		gcp->target.len += (uint32_t)r;
+		gwp_conn_buf_commit(&gcp->target, (size_t)r);
 
 #ifdef CONFIG_HTTPS
 parse:
@@ -2680,8 +2613,6 @@ parse:
 static void adopt_winning_attempt(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 				  uint8_t slot)
 {
-	uint8_t i;
-
 	gcp->target.fd = gcp->attempt_fd[slot];
 	gcp->attempt_fd[slot] = -1;
 	/*
@@ -2692,11 +2623,7 @@ static void adopt_winning_attempt(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	 * re-deriving from cand[] would silently undo.
 	 */
 	gcp->target_addr = gcp->attempt_addr[slot];
-
-	for (i = 0; i < GWP_MAX_CONN_CAND; i++) {
-		if (gcp->attempt_fd[i] >= 0)
-			cancel_attempt(w, gcp, i);
-	}
+	cancel_attempts(w, gcp);
 
 	/* The race is over; no further candidate should join it. */
 	gcp->next_cand = gcp->nr_cand;
@@ -2735,11 +2662,7 @@ static int finish_target_connect(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	prep_client_watch_del(w, gcp);
 	arm_idle_timer(w, gcp);
 	gcp->is_target_alive = true;
-	pr_info(&w->ctx->lh,
-		"Target socket connected (fd=%d, idx=%u, ca=%s, ta=%s)",
-		gcp->target.fd, gcp->idx,
-		ip_to_str(&gcp->client_addr),
-		ip_to_str(&gcp->target_addr));
+	gwp_log_target_connected(w, gcp);
 
 	http_fwd = (gcp->prot_type == GWP_PROT_TYPE_HTTP && gcp->http_conn &&
 		    gwp_http_conn_is_forward(gcp->http_conn));
@@ -2819,31 +2742,15 @@ static int finish_target_connect(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 }
 
 /*
- * Whether the result @res of a connect says that the target accepted and then
- * reset the connection: a refused SYN gives ECONNREFUSED, one that is never
- * answered ETIMEDOUT. What it sent before the reset can still be read, so the
- * connect counts as a success. Not for an upstream proxy, whose reset fails
- * the handshake that is yet to run on the connection.
- */
-static bool target_was_up(const struct gwp_conn_pair *gcp, int res)
-{
-	return (res == -ECONNRESET || res == -EPIPE) && !gcp->upstream;
-}
-
-/*
- * A connect that target_was_up() took as a success. Its result has taken the
- * error off the socket, and nothing more can be sent to the target: its write
- * side counts as shut, and what the client sent for it is dropped. Forwarding
- * reads what the target sent, then the end of stream, and the pair ends once
- * that is delivered.
+ * A connect that gwp_conn_target_was_up() took as a success, by its result
+ * @res. What the client sent for the target is dropped too: nothing more can
+ * be sent to it. Forwarding reads what the target sent, then the end of
+ * stream, and the pair ends once that is delivered.
  */
 static void target_note_reset(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 			      int res)
 {
-	pr_dbg(&w->ctx->lh, "Target connected, then ended: %s (idx=%u, fd=%d)",
-		strerror(-res), gcp->idx, gcp->target.fd);
-	gcp->target.rst = true;
-	gcp->target.wr_shut = true;
+	gwp_conn_target_note_reset(w, gcp, -res);
 	gwp_conn_buf_consume(&gcp->client, gcp->client.len);
 }
 
@@ -2866,8 +2773,8 @@ static int handle_ev_target_attempt(struct gwp_wrk *w, void *udata,
 	if (unlikely(fd < 0))
 		return 0;		/* already retired */
 
-	/* Connected, then reset; see target_was_up(). */
-	if (target_was_up(gcp, res)) {
+	/* Connected, then reset; see gwp_conn_target_was_up(). */
+	if (gwp_conn_target_was_up(gcp, -res)) {
 		up_res = res;
 		res = 0;
 	}
@@ -2903,7 +2810,7 @@ static int handle_ev_target_attempt(struct gwp_wrk *w, void *udata,
 		 * candidate once nothing is outstanding, so a slow-but-working
 		 * address is not abandoned because a faster one was refused.
 		 */
-		if (has_inflight_attempt(gcp))
+		if (gwp_has_inflight_attempt(gcp))
 			return 0;
 
 		return connect_next_candidate(w, gcp, res);
@@ -3004,7 +2911,7 @@ static int handle_ev_timer(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	 * with none live, was removed: only account for it.
 	 */
 	if (!is_timer_del && res == -ETIME) {
-		uint64_t now = iou_now_ms();
+		uint64_t now = gwp_mono_ms();
 
 		if (!gcp->tmr_due || now < gcp->tmr_due) {
 			pr_dbg(&ctx->lh,
@@ -3057,22 +2964,10 @@ static int handle_ev_timer(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 		/*
 		 * Tell the client the origin timed out (SOCKS5 REP 0x06, HTTP
 		 * 504) rather than hanging up silently. Only once the request
-		 * is complete -- the other user of this timer is the protocol
-		 * handshake, where nothing has been requested yet. That is
-		 * while a target socket exists, while the target's name is
-		 * being looked up, and during a race, where there is no target
-		 * fd yet, so the in-flight attempts count as one.
+		 * is complete (gwp_conn_timeout_owed()).
 		 */
-		if (gcp->target.fd >= 0 || has_inflight_attempt(gcp) ||
-		    gwp_in_dns_lookup(gcp)) {
-			/* Not while the name resolves: no upstream yet. */
-			if (!gwp_in_dns_lookup(gcp)) {
-				gwp_upstream_note_end(gcp,
-						      GWP_UPSTREAM_END_TIMEOUT,
-						      gwp_upstream_timeout_val(gcp));
-				/* No time left to retry in. */
-				gwp_conn_upstream_failed(w, gcp, r, false);
-			}
+		if (gwp_conn_timeout_owed(gcp)) {
+			gwp_conn_timeout_upstream(w, gcp, r);
 
 			/* The pair ends once the answer can be given. */
 			if (upstream_tmo(w, gcp))
@@ -3107,45 +3002,10 @@ static int handle_sock_ret(int r)
 }
 
 /*
- * A recv from @c (@rx) or a send to it failed with @err while the pair
- * forwards. A plaintext peer that reset the connection, or died otherwise,
- * ends only its own side, as on the epoll loop (conn_note_reset() there):
- * nothing more can be sent to it, so its write side counts as shut and what
- * is queued for it is dropped (see drop_for_reset()), but what it sent before
- * goes on to the other side, like any data before an EOF. A failed recv has
- * returned the last of it, and is taken as the end of @c's stream. After a
- * failed send it is still queued on the socket, and the recv ends with an EOF
- * then, as the send has taken the error off the socket. The reset is
- * recorded in gwp_conn::rst. Returns true when @err was taken so.
- *
- * TLS sides are left as they were: a failure on one ends the pair at once,
- * and gwp_conn_pair_abort_target() passes the abort on.
- */
-static bool conn_note_reset(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
-			    struct gwp_conn *c, int err, bool rx)
-{
-	if (!gcp->is_target_alive || c->tls)
-		return false;
-	if (err != -ECONNRESET && err != -EPIPE && err != -ETIMEDOUT)
-		return false;
-
-	if (rx)
-		c->rd_eof = true;
-	if (!c->rst) {
-		pr_dbg(&w->ctx->lh, "%s connection ended: %s (idx=%u, fd=%d)",
-			c == &gcp->client ? "Client" : "Target",
-			strerror(-err), gcp->idx, c->fd);
-		c->rst = true;
-	}
-	c->wr_shut = true;
-	return true;
-}
-
-/*
- * @dst was reset (conn_note_reset()): what @src holds for it can no longer be
- * delivered. Drop it instead of sending it, and do not read @src for @dst
- * any more: the pair ends once @dst's own stream has been delivered, which
- * does not wait for @src. Returns true when @dst was reset.
+ * @dst was reset (gwp_conn_note_reset()): what @src holds for it can no
+ * longer be delivered. Drop it instead of sending it, and do not read @src
+ * for @dst any more: the pair ends once @dst's own stream has been
+ * delivered, which does not wait for @src. Returns true when @dst was reset.
  */
 static bool drop_for_reset(struct gwp_conn *src, struct gwp_conn *dst)
 {
@@ -3175,7 +3035,6 @@ static bool drop_for_reset(struct gwp_conn *src, struct gwp_conn *dst)
 static bool tls_close_client(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 {
 	struct gwp_iou_tls *t = gcp->tls_io;
-	int n;
 
 	if (t->tx_sent < t->tx_len)
 		return false;
@@ -3184,18 +3043,15 @@ static bool tls_close_client(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 
 	t->closing = true;
 	gwp_ssl_shutdown(gcp->client.tls);
-	n = gwp_ssl_bio_read(gcp->client.tls, t->tx, sizeof(t->tx));
-	if (n <= 0)
+	if (!tls_cipher_next(t, gcp->client.tls))
 		return true;
 
-	t->tx_len = (uint32_t)n;
-	t->tx_sent = 0;
 	prep_send_client_cipher(w, gcp, EV_BIT_IOU_CLIENT_SEND);
 	return false;
 }
 
 /*
- * The plaintext target was reset (conn_note_reset()) and the TLS client has
+ * The plaintext target was reset (gwp_conn_note_reset()) and the TLS client has
  * been handed all it sent. A close_notify would turn the abort into a clean
  * end: once the ciphertext the client is owed has left, the pair goes down
  * as it did at the reset before, and gwp_conn_pair_abort_target() deals with
@@ -3227,7 +3083,7 @@ static int tls_target_cut(struct gwp_conn_pair *gcp)
 static int iou_forward_progress(struct gwp_wrk __unused *w,
 				struct gwp_conn_pair *gcp)
 {
-	bool shut_client = false, shut_target = false, done;
+	bool shut_client = false, shut_target = false;
 
 	if (target_rx_done(gcp) && gcp->target.len == 0 && !gcp->client.wr_shut) {
 #ifdef CONFIG_HTTPS
@@ -3240,11 +3096,7 @@ static int iou_forward_progress(struct gwp_wrk __unused *w,
 			return 0;
 #endif
 		shut_client = true;
-		gcp->client.wr_shut = true;
-#ifdef CONFIG_HTTPS
-		if (client_is_tls(gcp))
-			gwp_ssl_tx_close(gcp->client.tls);
-#endif
+		gwp_conn_mark_wr_shut(&gcp->client);
 	}
 
 	if (gcp->client.rd_eof && gcp->client.len == 0 && !gcp->target.wr_shut) {
@@ -3258,35 +3110,16 @@ static int iou_forward_progress(struct gwp_wrk __unused *w,
 			return 0;
 #endif
 		shut_target = true;
-		gcp->target.wr_shut = true;
-#ifdef CONFIG_HTTPS
-		if (target_is_tls(gcp))
-			gwp_ssl_tx_close(gcp->target.tls);
-#endif
+		gwp_conn_mark_wr_shut(&gcp->target);
 	}
 
 	/*
-	 * Once both directions are done the pair is torn down, and closing
-	 * its sockets sends the FINs. A shutdown() right before that close
-	 * only costs a syscall, provided nothing is left unread on the
-	 * socket: close() answers unread data with an RST instead of a FIN.
 	 * Here a write side is shut only after the other socket's read side
 	 * reached EOF, so when both are done both sockets have been read to
-	 * EOF; the test is kept explicit, as in the epoll loop. The survivor
-	 * of a reset gets no FIN at all: the teardown passes the reset on
-	 * (gwp_conn_reset_passes_to()).
+	 * EOF; gwp_conn_pair_shut_wr() keeps the test explicit all the same.
 	 */
-	done = gcp->client.wr_shut && gcp->target.wr_shut;
-	if (shut_client && !(done && (gcp->client.rd_eof ||
-		gwp_conn_reset_passes_to(gcp, &gcp->client))))
-		__sys_shutdown(gcp->client.fd, SHUT_WR);
-	if (shut_target && !(done && (gcp->target.rd_eof ||
-		gwp_conn_reset_passes_to(gcp, &gcp->target))))
-		__sys_shutdown(gcp->target.fd, SHUT_WR);
-	if (done)
-		return -ECONNRESET;
-
-	return 0;
+	return gwp_conn_pair_shut_wr(gcp, shut_client, shut_target) ?
+	       -ECONNRESET : 0;
 }
 
 static int handle_ev_client_recv(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
@@ -3298,7 +3131,7 @@ static int handle_ev_client_recv(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	if (r < 0) {
 		if (r == -EAGAIN || r == -EINTR)
 			return prep_recv_client(w, gcp);
-		if (!conn_note_reset(w, gcp, &gcp->client, r, true))
+		if (!gwp_conn_note_reset(w, gcp, &gcp->client, r, true))
 			return r;
 		/* A send to the client in flight finds the reset itself. */
 		if (!gcp->client_tx)
@@ -3371,12 +3204,22 @@ static int handle_ev_target_recv(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 			return 0;
 		}
 		/*
+		 * A connect that reported the reset (target_note_reset()) may
+		 * have left the socket disconnected: the kernel retries the
+		 * connect once its poll sees the socket writable, and a retry
+		 * that finds it reset by then takes the error and disconnects
+		 * it, dropping what the target had sent. The recv then fails
+		 * with -ENOTCONN, which is the same end.
+		 */
+		if (r == -ENOTCONN && gcp->target.rst)
+			r = -ECONNRESET;
+		/*
 		 * A reset ends the target's stream as an EOF would, after all
 		 * it sent: the HTTP forwarding filter answers 502 for an origin
 		 * that resets inside its response header, as for one that
 		 * closes there.
 		 */
-		if (!conn_note_reset(w, gcp, &gcp->target, r, true))
+		if (!gwp_conn_note_reset(w, gcp, &gcp->target, r, true))
 			return r;
 		r = 0;
 	}
@@ -3417,7 +3260,7 @@ static int handle_ev_client_send(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	int r = cqe->res;
 
 	gcp->client_tx = false;
-	if (r < 0 && conn_note_reset(w, gcp, &gcp->client, r, false)) {
+	if (r < 0 && gwp_conn_note_reset(w, gcp, &gcp->client, r, false)) {
 		gwp_conn_buf_consume(&gcp->target, gcp->target.len);
 		return iou_forward_progress(w, gcp);
 	}
@@ -3458,7 +3301,7 @@ static int handle_ev_client_send(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 		if (gcp->target.len > 0 ||
 		    gwp_ssl_bio_pending(gcp->client.tls) > 0) {
 			send_client_tls(w, gcp);
-		} else if (upstream_start_held(gcp)) {
+		} else if (gwp_upstream_start_held(gcp)) {
 			return upstream_iou_start(w, gcp);
 		} else if (t->prot_resume) {
 			t->prot_resume = false;
@@ -3495,7 +3338,7 @@ static int handle_ev_client_send(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 		return gcp->fail_err;
 
 	/* The reply is out; the upstream handshake may use target.buf now. */
-	if (upstream_start_held(gcp))
+	if (gwp_upstream_start_held(gcp))
 		return upstream_iou_start(w, gcp);
 
 	/*
@@ -3518,11 +3361,11 @@ static int handle_ev_target_send(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	/*
 	 * The target was reset: what the client sends can no longer reach it,
 	 * but what the target sent before the reset is still to be read, and
-	 * the target's recv goes on until it ends (conn_note_reset()). Over
+	 * the target's recv goes on until it ends (gwp_conn_note_reset()). Over
 	 * HTTP forwarding, a request whose send failed so while the response
 	 * header is awaited is answered 502 then, as a reset there is.
 	 */
-	if (r < 0 && conn_note_reset(w, gcp, &gcp->target, r, false)) {
+	if (r < 0 && gwp_conn_note_reset(w, gcp, &gcp->target, r, false)) {
 		gwp_conn_buf_consume(&gcp->client, gcp->client.len);
 		return iou_forward_progress(w, gcp);
 	}
@@ -3570,119 +3413,25 @@ static int acl_reject_target(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	return -EACCES;
 }
 
-/*
- * Start the next candidate address, having already tried (or not yet started)
- * the others. @err is why the previous attempt failed, reported to the client
- * if no candidate is left. Returns 0 once an attempt is in flight, or a
- * negative errno once they are exhausted.
- *
- * A candidate the ACL rejects is skipped rather than being fatal: the rule
- * denied that address, not the name, and another address of the same host may
- * well be permitted. Only when every candidate is denied does the client get
- * the ACL rejection.
- */
+/* Queue the client's failure reply, as acl_reject_target() does. */
+static int send_fail_reply(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
+{
+	prep_send_client(w, gcp);
+	return 0;
+}
+
+static const struct gwp_connect_ops connect_ops = {
+	.start		= start_connect_attempt,
+	.arm_race	= arm_attempt_timer,
+	.wait_fd	= wait_for_fd,
+	.acl_reject	= acl_reject_target,
+	.send_reply	= send_fail_reply,
+};
+
 static int connect_next_candidate(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 				  int err)
 {
-	bool acl_denied = false;
-
-	/*
-	 * No candidate list at all: socks5h:// hands the hostname to the
-	 * upstream proxy and never resolves it here, so target_addr stays
-	 * unset and there is exactly one connect to make -- to the upstream.
-	 * Attempt it once, leaving target_addr untouched so the ACL keeps
-	 * seeing "no resolved IP" and matches on -m domain as before.
-	 */
-	if (!gcp->nr_cand) {
-		if (gcp->next_cand)
-			goto exhausted;
-
-		gcp->next_cand = 1;
-		if (!gwp_ctx_acl_target_allowed(w->ctx, gcp))
-			return acl_reject_target(w, gcp);
-
-		err = start_connect_attempt(w, gcp, 0);
-		if (!err)
-			return 0;
-		goto exhausted;
-	}
-
-	while (gcp->next_cand < gcp->nr_cand) {
-		uint8_t slot = gcp->next_cand;
-
-		gcp->target_addr = gcp->cand[gcp->next_cand++];
-
-		if (!gwp_ctx_acl_target_allowed(w->ctx, gcp)) {
-			acl_denied = true;
-			continue;
-		}
-
-		gcp->flags |= GWP_CONN_FLAG_ACL_CAND_OK;
-		err = start_connect_attempt(w, gcp, slot);
-		if (!err) {
-			/*
-			 * Racing: do not wait for this attempt to resolve
-			 * before queueing the next one.
-			 */
-			arm_attempt_timer(w, gcp);
-			return 0;
-		}
-
-		pr_dbg(&w->ctx->lh, "Target %s did not start: %s (idx=%u)",
-			ip_to_str(&gcp->target_addr), strerror(-err), gcp->idx);
-
-		if (wait_for_fd(w, gcp, err))
-			return 0;
-
-		/*
-		 * Chaining: every attempt dials the same upstream proxy, so
-		 * walking the target's addresses would just repeat the same
-		 * failure. The candidates still matter for the ACL above and
-		 * for the destination named to the upstream. Not so for a
-		 * -j MARK or -j BIND, which is this candidate's alone: the
-		 * next one may well carry another, or none.
-		 */
-		if (gcp->upstream && !gcp->acl_sockopt.mark_set &&
-		    !gcp->acl_sockopt.bind.set)
-			break;
-	}
-
-	/*
-	 * Nothing new could be started. If earlier attempts are still racing,
-	 * one of them may yet succeed -- wait for it rather than failing now.
-	 */
-	if (has_inflight_attempt(gcp))
-		return 0;
-
-	/*
-	 * The ACL is the reason this request failed only if it denied every
-	 * candidate. Once any address was allowed -- possibly on an earlier
-	 * walk, whose attempt has since failed -- the honest answer is that
-	 * attempt's error, not a rejection that applies to the addresses we
-	 * merely skipped.
-	 */
-	if (acl_denied && !(gcp->flags & GWP_CONN_FLAG_ACL_CAND_OK))
-		return acl_reject_target(w, gcp);
-
-exhausted:
-	pr_dbg(&w->ctx->lh, "No target address left to try (idx=%u): %s",
-		gcp->idx, strerror(-err));
-	/* No socket left to close: the retry walks the candidates again. */
-	if (gwp_conn_upstream_failed(w, gcp, err, true)) {
-		gcp->next_cand = 0;
-		return connect_next_candidate(w, gcp, err);
-	}
-
-	/*
-	 * Report the failure instead of just hanging up, so the client learns
-	 * the target refused rather than guessing: a SOCKS5 REP (RFC 1928 s6)
-	 * or an HTTP 502. Queued before the error return tears the pair down,
-	 * as acl_reject_target() does.
-	 */
-	if (!gwp_conn_fail_reply(w, gcp, err) && gcp->target.len)
-		prep_send_client(w, gcp);
-
-	return err;
+	return gwp_conn_next_candidate(w, gcp, err, &connect_ops);
 }
 
 /*
@@ -3766,9 +3515,7 @@ static void prep_udp_recv(struct gwp_wrk *w, struct gwp_conn_pair *gcp)
 	u->mh.msg_iov = &u->iov;
 	u->mh.msg_iovlen = 1;
 	io_uring_prep_recvmsg(s, gcp->udp_fd, &u->mh, 0);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_UDP_RX;
-	get_gcp_io(gcp, s);
+	iou_own_sqe_io(s, gcp, EV_BIT_IOU_UDP_RX);
 }
 
 /*
@@ -3781,21 +3528,11 @@ static void prep_udp_send(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 	struct gwp_iou_udp *u = gcp->udp_iou;
 	struct io_uring_sqe *s = get_sqe_nofail(w);
 
+	/* The send reads the destination after this returns: keep a copy. */
 	u->dst = out->dst;
-	u->iov.iov_base = out->buf;
-	u->iov.iov_len = out->len;
-	memset(&u->mh, 0, sizeof(u->mh));
-	u->mh.msg_name = &u->dst;
-	u->mh.msg_namelen = out->dstlen;
-	u->mh.msg_iov = &u->iov;
-	u->mh.msg_iovlen = 1;
-	u->mh.msg_controllen = gwp_udp_src_cmsg(out, &u->cb);
-	if (u->mh.msg_controllen)
-		u->mh.msg_control = u->cb.b;
+	gwp_udp_out_msg(&u->mh, &u->iov, &u->cb, &u->dst, out);
 	io_uring_prep_sendmsg(s, gcp->udp_fd, &u->mh, MSG_NOSIGNAL);
-	io_uring_sqe_set_data(s, gcp);
-	s->user_data |= EV_BIT_IOU_UDP_TX;
-	get_gcp_io(gcp, s);
+	iou_own_sqe_io(s, gcp, EV_BIT_IOU_UDP_TX);
 }
 
 /*
@@ -3901,8 +3638,7 @@ static int chk_prot_result(struct gwp_wrk *w, struct gwp_conn_pair *gcp, int r)
 {
 	int ct = gcp->conn_state;
 
-	if (r == -EINPROGRESS &&
-	    (ct == CONN_STATE_SOCKS5_DNS_QUERY || ct == CONN_STATE_HTTP_DNS_QUERY))
+	if (r == -EINPROGRESS && gwp_in_dns_lookup(gcp))
 		return prep_domain_resolution(w, gcp);
 
 	if (r == 0 &&
@@ -3992,7 +3728,7 @@ static int handle_ev_client_prot(struct gwp_wrk *w,
 		return prep_recv_client_prot(w, gcp);
 	}
 
-	gcp->client.len += (uint32_t)r;
+	gwp_conn_buf_commit(&gcp->client, (size_t)r);
 	return process_client_prot(w, gcp);
 }
 
@@ -4035,8 +3771,9 @@ static int handle_ev_dns_query(struct gwp_wrk *w, void *udata)
 	 * named an address does from the start, and says so, as on epoll
 	 * (handle_connect()). What asks whether a connect is under way goes
 	 * by the state: the handshake held for the client's reply
-	 * (upstream_start_held()) would never start, and a connect timeout
-	 * would be taken for the lookup's and not charged to an upstream.
+	 * (gwp_upstream_start_held()) would never start, and a connect
+	 * timeout would be taken for the lookup's and not charged to an
+	 * upstream.
 	 */
 	if (gcp->conn_state == CONN_STATE_SOCKS5_DNS_QUERY)
 		gcp->conn_state = CONN_STATE_SOCKS5_CONNECT;
@@ -4087,18 +3824,9 @@ static bool hold_for_fail_reply(struct gwp_wrk *w, struct gwp_conn_pair *gcp,
 
 	gcp->fail_err = err;
 
-	gwp_conn_pair_abort_attempts(gcp);
-	for (i = 0; i < GWP_MAX_CONN_CAND; i++) {
-		if (gcp->attempt_fd[i] >= 0)
-			cancel_attempt(w, gcp, i);
-	}
-	prep_attempt_timer_del(w, gcp);
-	/* The caller holds a reference of its own, as for shutdown_gcp(). */
-	if (gcp->gde) {
-		gwp_dns_entry_cancel(gcp->gde);
-		gcp->gde = NULL;
-		put_gcp(w, gcp);
-	}
+	retire_attempts(w, gcp);
+	/* The caller holds a reference of its own (cancel_lookup()). */
+	cancel_lookup(w, gcp);
 
 	/*
 	 * Each removal takes one live timer, and the one armed behind them
@@ -4221,10 +3949,8 @@ static int handle_event(struct gwp_wrk *w, struct io_uring_cqe *cqe)
 	 * the common teardown below expects it. A block of selectors rather
 	 * than one value, hence the range test ahead of the switch.
 	 */
-	if (ev_bit >= EV_BIT_TARGET_ATTEMPT &&
-	    ev_bit < EV_BIT_TARGET_ATTEMPT +
-		     ((uint64_t)GWP_MAX_CONN_CAND << 48ull)) {
-		uint8_t slot = (uint8_t)((ev_bit - EV_BIT_TARGET_ATTEMPT) >> 48ull);
+	if (gwp_ev_bit_is_attempt(ev_bit)) {
+		uint8_t slot = gwp_ev_bit_attempt_slot(ev_bit);
 
 		pr_dbg(&ctx->lh, "Handling target attempt %u event: %d", slot,
 			cqe->res);
@@ -4526,21 +4252,14 @@ int gwp_ctx_thread_entry_io_uring(struct gwp_wrk *w)
 __cold
 void gwp_ctx_signal_all_io_uring(struct gwp_ctx *ctx)
 {
-	static const uint64_t one = 1;
 	int i;
 
 	ctx->stop = true;
 	if (atomic_exchange(&ctx->stop_signalled, true))
 		return;
 
-	for (i = 0; i < ctx->cfg.nr_workers; i++) {
-		int fd = ctx->workers[i].iou->stop_efd;
-		ssize_t r;
-
-		do {
-			r = __sys_write(fd, &one, sizeof(one));
-		} while (r == -EINTR);
-	}
+	for (i = 0; i < ctx->cfg.nr_workers; i++)
+		(void)gwp_eventfd_signal(ctx->workers[i].iou->stop_efd);
 }
 
 #endif // CONFIG_IO_URING

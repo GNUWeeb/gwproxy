@@ -17,10 +17,8 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-
-#ifndef ARRAY_SIZE
-#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
-#endif
+#include "test_util.h"
+#include <gwproxy/common.h>
 
 struct req_template {
 	const char *domain;
@@ -96,6 +94,27 @@ static int wait_entries(struct gwp_dns_ctx *ctx, struct gwp_dns_entry **want,
 	}
 
 	return 0;
+}
+
+/*
+ * Queue one request for @name on completion queue 0, wait up to @timeout ms
+ * for it, and check it came back with @want_res. The entry is the caller's
+ * to free. Its udata is a slot that stays valid after this returns, as
+ * wait_entries() checks udata against where the entry is kept.
+ */
+static struct gwp_dns_entry *resolve_one(struct gwp_dns_ctx *ctx,
+					 const char *name, uint16_t port,
+					 int timeout, int want_res)
+{
+	static struct gwp_dns_entry *slot;
+	int r;
+
+	slot = gwp_dns_queue(ctx, 0, name, port, NULL, &slot);
+	assert(slot);
+	r = wait_entries(ctx, &slot, 1, timeout);
+	assert(!r);
+	assert(slot->res == want_res);
+	return slot;
 }
 
 /*
@@ -212,11 +231,7 @@ static void test_dns_cache(void)
 	assert(!r);
 	assert(ctx != NULL);
 
-	e = gwp_dns_queue(ctx, 0, "localhost", 80, NULL, &e);
-	assert(e != NULL);
-	r = wait_entries(ctx, &e, 1, 5000);
-	assert(r == 0);
-	assert(e->res == 0);
+	e = resolve_one(ctx, "localhost", 80, 5000, 0);
 	r = e->addrs[0].sa.sa_family;
 	assert(r == AF_INET || r == AF_INET6);
 	gwp_dns_entry_free(e);
@@ -231,18 +246,6 @@ static void test_dns_cache(void)
 	r = gwp_dns_cache_lookup(ctx, "aaaa.com", 80, &addr);
 	assert(r == -ENOENT);
 	gwp_dns_ctx_free(ctx);
-}
-
-/* A throwaway one-address (IPv4) addrinfo for direct cache-layer tests. */
-static void fill_ai_v4(struct addrinfo *ai, struct sockaddr_in *sa)
-{
-	memset(sa, 0, sizeof(*sa));
-	sa->sin_family = AF_INET;
-	sa->sin_addr.s_addr = htonl(0x7f000001);	/* 127.0.0.1 */
-	memset(ai, 0, sizeof(*ai));
-	ai->ai_family = AF_INET;
-	ai->ai_addr = (struct sockaddr *)sa;
-	ai->ai_addrlen = sizeof(*sa);
 }
 
 /*
@@ -402,11 +405,7 @@ static void test_addr_list(void)
 	r = gwp_dns_ctx_init(&ctx, &cfg);
 	assert(!r);
 
-	e = gwp_dns_queue(ctx, 0, "localhost", 80, NULL, &e);
-	assert(e != NULL);
-	r = wait_entries(ctx, &e, 1, 5000);
-	assert(r == 0);
-	assert(e->res == 0);
+	e = resolve_one(ctx, "localhost", 80, 5000, 0);
 
 	/* At least one address, and the count must match what was filled in. */
 	assert(e->nr_addrs >= 1);
@@ -479,11 +478,8 @@ static void test_cancel(void)
 	gwp_dns_entry_cancel(c2);
 
 	/* Queued after them, so it finishes after them on the one thread. */
-	e = gwp_dns_queue(ctx, 0, "localhost", 81, NULL, &e);
-	assert(e);
-	r = wait_entries(ctx, &e, 1, 5000);
-	assert(!r);
-	assert(e->res == 0 && e->addrs[0].i4.sin_port == htons(81));
+	e = resolve_one(ctx, "localhost", 81, 5000, 0);
+	assert(e->addrs[0].i4.sin_port == htons(81));
 	gwp_dns_entry_free(e);
 
 	/* Left for gwp_dns_ctx_free(): one delivered on queue 1, unpopped. */
@@ -525,11 +521,7 @@ static void test_shared_lookup(void)
 
 	memset(longname, 'a', sizeof(longname) - 1);
 	longname[sizeof(longname) - 1] = '\0';
-	bad = gwp_dns_queue(ctx, 0, longname, 80, NULL, &bad);
-	assert(bad);
-	r = wait_entries(ctx, &bad, 1, 5000);
-	assert(!r);
-	assert(bad->res == -EHOSTUNREACH);
+	bad = resolve_one(ctx, longname, 80, 5000, -EHOSTUNREACH);
 	gwp_dns_entry_free(bad);
 
 	gwp_dns_ctx_free(ctx);
@@ -564,11 +556,7 @@ static void test_negative_cache(void)
 	assert(r == -ENOENT);
 
 	/* .invalid never resolves (RFC 2606), online or not. */
-	e = gwp_dns_queue(ctx, 0, "no-such-host.invalid", 80, NULL, &e);
-	assert(e);
-	r = wait_entries(ctx, &e, 1, 30000);
-	assert(!r);
-	assert(e->res == -EHOSTUNREACH);
+	e = resolve_one(ctx, "no-such-host.invalid", 80, 30000, -EHOSTUNREACH);
 	gwp_dns_entry_free(e);
 
 	/* Inserted after delivery; wait for it. */

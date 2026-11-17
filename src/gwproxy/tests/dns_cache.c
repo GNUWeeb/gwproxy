@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <arpa/inet.h>
+#include "test_util.h"
 
 static size_t longest_chain(const struct gwp_dns_cache *cache)
 {
@@ -53,13 +54,7 @@ static void test_hash_flood(void)
 	size_t chain;
 	int i, j, r;
 
-	memset(&sa, 0, sizeof(sa));
-	sa.sin_family = AF_INET;
-	sa.sin_addr.s_addr = htonl(0x7f000001);
-	memset(&ai, 0, sizeof(ai));
-	ai.ai_family = AF_INET;
-	ai.ai_addr = (struct sockaddr *)&sa;
-	ai.ai_addrlen = sizeof(sa);
+	fill_ai_v4(&ai, &sa);
 
 	r = gwp_dns_cache_init(&cache, NR, 0);
 	assert(!r && cache);
@@ -103,12 +98,7 @@ static void test_lookup_does_not_sweep(void)
 	size_t n;
 	int i, r;
 
-	memset(&sa, 0, sizeof(sa));
-	sa.sin_family = AF_INET;
-	memset(&ai, 0, sizeof(ai));
-	ai.ai_family = AF_INET;
-	ai.ai_addr = (struct sockaddr *)&sa;
-	ai.ai_addrlen = sizeof(sa);
+	fill_ai_v4(&ai, &sa);
 
 	/* More buckets than one housekeeping step covers. */
 	r = gwp_dns_cache_init(&cache, 4096, 0);
@@ -162,12 +152,7 @@ static void test_full_table_reclaims_expired(void)
 	int i, r, refused = 0;
 	char name[32];
 
-	memset(&sa, 0, sizeof(sa));
-	sa.sin_family = AF_INET;
-	memset(&ai, 0, sizeof(ai));
-	ai.ai_family = AF_INET;
-	ai.ai_addr = (struct sockaddr *)&sa;
-	ai.ai_addrlen = sizeof(sa);
+	fill_ai_v4(&ai, &sa);
 
 	r = gwp_dns_cache_init(&cache, BUCKETS, CAP);
 	assert(!r && cache);
@@ -222,11 +207,101 @@ static void test_full_table_reclaims_expired(void)
 	gwp_dns_cache_free(cache);
 }
 
+/* The names in the one chain of a one-bucket table, head first. */
+static void chain_names(const struct gwp_dns_cache *cache, char *out,
+			size_t len)
+{
+	const struct dns_cache_entry *e;
+	size_t n = 0;
+
+	out[0] = '\0';
+	for (e = cache->map.table[0]; e; e = e->next)
+		n += (size_t)snprintf(&out[n], len - n, "%s%s", n ? " " : "",
+				      (const char *)e->e.block);
+	assert(n < len);
+}
+
+static void expire(struct gwp_dns_cache *cache, const char *name)
+{
+	struct dns_cache_entry *e;
+
+	for (e = cache->map.table[0]; e; e = e->next) {
+		if (!strcmp((const char *)e->e.block, name)) {
+			e->expired_at = time(NULL) - 1;
+			return;
+		}
+	}
+	assert(0);
+}
+
+/*
+ * An insert walks the chain of its bucket: it unlinks the expired entries it
+ * passes, at the head and further in, replaces a live entry of the same name
+ * where it stands and stops there, and appends a new name at the end.
+ */
+static void test_chain_walk(void)
+{
+	struct gwp_dns_cache *cache = NULL;
+	struct gwp_dns_cache_addrs ca;
+	struct sockaddr_in sa;
+	struct addrinfo ai;
+	char names[64];
+	int r;
+
+	fill_ai_v4(&ai, &sa);
+
+	r = gwp_dns_cache_init(&cache, 1, 0);
+	assert(!r && cache);
+
+	assert(!gwp_dns_cache_insert(cache, "a.test", &ai, time(NULL) + 100));
+	assert(!gwp_dns_cache_insert(cache, "b.test", &ai, time(NULL) + 100));
+	assert(!gwp_dns_cache_insert(cache, "c.test", &ai, time(NULL) + 100));
+	assert(!gwp_dns_cache_insert(cache, "d.test", &ai, time(NULL) + 100));
+	chain_names(cache, names, sizeof(names));
+	assert(!strcmp(names, "a.test b.test c.test d.test"));
+	assert(cache->map.nr_entries == 4);
+
+	/* The expired head goes; the walk stops at b, so c stays. */
+	expire(cache, "a.test");
+	expire(cache, "c.test");
+	sa.sin_addr.s_addr = htonl(0x7f000002);
+	assert(!gwp_dns_cache_insert(cache, "B.TEST", &ai, time(NULL) + 100));
+	chain_names(cache, names, sizeof(names));
+	assert(!strcmp(names, "b.test c.test d.test"));
+	assert(cache->map.nr_entries == 3);
+	assert(!gwp_dns_cache_lookup_addrs(cache, "b.test", &ca));
+	assert(ca.nr_i4 == 1 && !memcmp(&ca.i4[0], &sa.sin_addr, 4));
+
+	/* A new name walks the whole chain and drops c on the way. */
+	assert(!gwp_dns_cache_insert(cache, "e.test", &ai, time(NULL) + 100));
+	chain_names(cache, names, sizeof(names));
+	assert(!strcmp(names, "b.test d.test e.test"));
+	assert(cache->map.nr_entries == 3);
+
+	/* A replaced tail keeps its place, and nothing follows it. */
+	assert(!gwp_dns_cache_insert(cache, "e.test", &ai, time(NULL) + 100));
+	chain_names(cache, names, sizeof(names));
+	assert(!strcmp(names, "b.test d.test e.test"));
+	assert(cache->map.nr_entries == 3);
+
+	/* Everything expired: the chain empties and takes the new name. */
+	expire(cache, "b.test");
+	expire(cache, "d.test");
+	expire(cache, "e.test");
+	assert(!gwp_dns_cache_insert(cache, "f.test", &ai, time(NULL) + 100));
+	chain_names(cache, names, sizeof(names));
+	assert(!strcmp(names, "f.test"));
+	assert(cache->map.nr_entries == 1);
+
+	gwp_dns_cache_free(cache);
+}
+
 int main(void)
 {
 	test_hash_flood();
 	test_lookup_does_not_sweep();
 	test_full_table_reclaims_expired();
+	test_chain_walk();
 	printf("All tests passed.\n");
 	return 0;
 }

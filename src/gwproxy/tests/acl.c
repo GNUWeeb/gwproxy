@@ -10,6 +10,7 @@
 /* Before common.h: musl's struct stat has a field named __unused. */
 #include <sys/stat.h>
 #include <gwproxy/acl.h>
+#include <gwproxy/upstream_lb.h>
 #include <gwproxy/common.h>
 #include <arpa/inet.h>
 #include <assert.h>
@@ -23,43 +24,44 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <limits.h>
+#include "test_util.h"
 
-static struct gwp_sockaddr sa4(const char *ip, uint16_t port)
-{
-	struct gwp_sockaddr s;
-
-	memset(&s, 0, sizeof(s));
-	s.i4.sin_family = AF_INET;
-	assert(inet_pton(AF_INET, ip, &s.i4.sin_addr) == 1);
-	s.i4.sin_port = htons(port);
-	return s;
-}
-
-static struct gwp_sockaddr sa6(const char *ip, uint16_t port)
-{
-	struct gwp_sockaddr s;
-
-	memset(&s, 0, sizeof(s));
-	s.i6.sin6_family = AF_INET6;
-	assert(inet_pton(AF_INET6, ip, &s.i6.sin6_addr) == 1);
-	s.i6.sin6_port = htons(port);
-	return s;
-}
-
-/* An IPv4 address as the v4-mapped IPv6 the dual-stack UDP relay would see. */
+/*
+ * An IPv4 address as the v4-mapped IPv6 the dual-stack UDP relay would see.
+ * A wrapper, as its callers hold the address as IPv4: some of them pick from
+ * the same list for plain IPv4 too.
+ */
 static struct gwp_sockaddr sa4mapped(const char *ip, uint16_t port)
 {
-	struct gwp_sockaddr s;
-	uint8_t v4[4];
+	char v6[INET6_ADDRSTRLEN];
 
-	memset(&s, 0, sizeof(s));
-	s.i6.sin6_family = AF_INET6;
-	assert(inet_pton(AF_INET, ip, v4) == 1);
-	s.i6.sin6_addr.s6_addr[10] = 0xff;
-	s.i6.sin6_addr.s6_addr[11] = 0xff;
-	memcpy(&s.i6.sin6_addr.s6_addr[12], v4, 4);
-	s.i6.sin6_port = htons(port);
-	return s;
+	assert(snprintf(v6, sizeof(v6), "::ffff:%s", ip) < (int)sizeof(v6));
+	return gwp_test_addr(v6, port);
+}
+
+/*
+ * @s, read as an address of @family, is @ip, with the port @port unless @port
+ * is negative. Checking the family field itself is left to the caller.
+ */
+static void assert_addr(const struct gwp_sockaddr *s, int family,
+			const char *ip, int port)
+{
+	char got[INET6_ADDRSTRLEN];
+	uint16_t p;
+
+	if (family == AF_INET6) {
+		assert(inet_ntop(AF_INET6, &s->i6.sin6_addr, got, sizeof(got)));
+		p = ntohs(s->i6.sin6_port);
+	} else {
+		assert(family == AF_INET);
+		assert(inet_ntop(AF_INET, &s->i4.sin_addr, got, sizeof(got)));
+		p = ntohs(s->i4.sin_port);
+	}
+	if (strcmp(got, ip) || (port >= 0 && p != port)) {
+		fprintf(stderr, "got %s:%u, want %s:%d\n", got,
+			(unsigned int)p, ip, port);
+		assert(0);
+	}
 }
 
 static enum gwp_acl_verdict out(struct gwp_acl *a, struct gwp_sockaddr *t,
@@ -71,6 +73,24 @@ static enum gwp_acl_verdict out(struct gwp_acl *a, struct gwp_sockaddr *t,
 	};
 
 	return gwp_acl_eval_output(a, &req);
+}
+
+/* out() for a TCP connection to @ip:@port, an IPv4 or IPv6 literal. */
+static enum gwp_acl_verdict out_ip(struct gwp_acl *a, const char *ip,
+				   uint16_t port)
+{
+	struct gwp_sockaddr t = gwp_test_addr(ip, port);
+
+	return out(a, &t, NULL, port, GWP_ACL_PROTO_TCP);
+}
+
+/* out_ip() for the IPv4 @ip as the v4-mapped address sa4mapped() makes. */
+static enum gwp_acl_verdict out_mapped(struct gwp_acl *a, const char *ip,
+				       uint16_t port)
+{
+	struct gwp_sockaddr t = sa4mapped(ip, port);
+
+	return out(a, &t, NULL, port, GWP_ACL_PROTO_TCP);
 }
 
 static enum gwp_acl_verdict out_user(struct gwp_acl *a, struct gwp_sockaddr *t,
@@ -108,51 +128,36 @@ static const char DEFAULT_RULES[] =
 static noinline void test_default_ruleset(void)
 {
 	struct gwp_acl *a = NULL;
-	struct gwp_sockaddr s;
 	int r;
 
 	r = gwp_acl_parse_str(&a, DEFAULT_RULES);
 	assert(!r && a);
 
 	/* Public IP on an allowed port is accepted. */
-	s = sa4("8.8.8.8", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
-	s = sa4("8.8.8.8", 443);
-	assert(out(a, &s, NULL, 443, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "8.8.8.8", 80) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "8.8.8.8", 443) == GWP_ACL_ACCEPT);
 
 	/* Public IP on a disallowed port is rejected (! --dports). */
-	s = sa4("8.8.8.8", 22);
-	assert(out(a, &s, NULL, 22, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
+	assert(out_ip(a, "8.8.8.8", 22) == GWP_ACL_REJECT);
 
 	/* Private / loopback ranges rejected even on an allowed port. */
-	s = sa4("127.0.0.1", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa4("10.1.2.3", 443);
-	assert(out(a, &s, NULL, 443, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa4("192.168.5.5", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa4("172.16.0.1", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa4("172.31.255.255", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
+	assert(out_ip(a, "127.0.0.1", 80) == GWP_ACL_REJECT);
+	assert(out_ip(a, "10.1.2.3", 443) == GWP_ACL_REJECT);
+	assert(out_ip(a, "192.168.5.5", 80) == GWP_ACL_REJECT);
+	assert(out_ip(a, "172.16.0.1", 80) == GWP_ACL_REJECT);
+	assert(out_ip(a, "172.31.255.255", 80) == GWP_ACL_REJECT);
 
 	/* 172.15/16 is just outside 172.16.0.0/12 -> allowed. */
-	s = sa4("172.15.0.1", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "172.15.0.1", 80) == GWP_ACL_ACCEPT);
 
 	/* v4-mapped loopback must also hit the 127.0.0.0/8 rule. */
-	s = sa4mapped("127.0.0.1", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
+	assert(out_mapped(a, "127.0.0.1", 80) == GWP_ACL_REJECT);
 
 	/* IPv6 link-local / ULA rejected; public v6 allowed. */
-	s = sa6("fe80::1", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa6("fc00::1", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa6("2606:4700::1", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
-	s = sa6("2606:4700::1", 22);
-	assert(out(a, &s, NULL, 22, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
+	assert(out_ip(a, "fe80::1", 80) == GWP_ACL_REJECT);
+	assert(out_ip(a, "fc00::1", 80) == GWP_ACL_REJECT);
+	assert(out_ip(a, "2606:4700::1", 80) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "2606:4700::1", 22) == GWP_ACL_REJECT);
 
 	gwp_acl_destroy(a);
 }
@@ -171,31 +176,23 @@ static noinline void test_v4mapped_cidr(void)
 		"-A OUTPUT -d ::ffff:10.0.0.0/104 -j REJECT\n"
 		"-A OUTPUT -d ::ffff:192.0.2.7 -j REJECT\n"
 		"-A INPUT -s ::ffff:198.51.100.0/120 -j REJECT\n"));
-	s = sa4("10.1.2.3", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa4mapped("10.1.2.3", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa4("11.1.2.3", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
-	s = sa4("192.0.2.7", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa4("192.0.2.8", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "10.1.2.3", 80) == GWP_ACL_REJECT);
+	assert(out_mapped(a, "10.1.2.3", 80) == GWP_ACL_REJECT);
+	assert(out_ip(a, "11.1.2.3", 80) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "192.0.2.7", 80) == GWP_ACL_REJECT);
+	assert(out_ip(a, "192.0.2.8", 80) == GWP_ACL_ACCEPT);
 	/* The rule is IPv4 now: a non-mapped IPv6 target is not caught. */
-	s = sa6("::10.1.2.3", 80);
-	assert(out(a, &s, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "::10.1.2.3", 80) == GWP_ACL_ACCEPT);
 	s = sa4mapped("198.51.100.9", 1234);
 	assert(in(a, &s, 1234, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa4("198.51.101.9", 1234);
+	s = gwp_test_addr("198.51.101.9", 1234);
 	assert(in(a, &s, 1234, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
 	gwp_acl_destroy(a);
 
 	/* All of ::ffff:0:0/96 is all of IPv4. */
 	assert(!gwp_acl_parse_str(&a, "-A OUTPUT -d ::ffff:0:0/96 -j REJECT\n"));
-	s = sa4("93.184.216.34", 443);
-	assert(out(a, &s, NULL, 443, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa6("2606:4700::1", 443);
-	assert(out(a, &s, NULL, 443, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "93.184.216.34", 443) == GWP_ACL_REJECT);
+	assert(out_ip(a, "2606:4700::1", 443) == GWP_ACL_ACCEPT);
 	gwp_acl_destroy(a);
 }
 
@@ -207,21 +204,18 @@ static noinline void test_ports_and_negation(void)
 	/* Port ranges and lists. */
 	assert(!gwp_acl_parse_str(&a,
 		"-A OUTPUT -d 1.2.3.4 --dports 1000-2000,8080 -j REJECT\n"));
-	s = sa4("1.2.3.4", 1500);
-	assert(out(a, &s, NULL, 1500, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa4("1.2.3.4", 8080);
-	assert(out(a, &s, NULL, 8080, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	s = sa4("1.2.3.4", 3000);
-	assert(out(a, &s, NULL, 3000, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "1.2.3.4", 1500) == GWP_ACL_REJECT);
+	assert(out_ip(a, "1.2.3.4", 8080) == GWP_ACL_REJECT);
+	assert(out_ip(a, "1.2.3.4", 3000) == GWP_ACL_ACCEPT);
 	gwp_acl_destroy(a);
 
 	/* Negated source: reject everything except 10.0.0.0/8. */
 	a = NULL;
 	assert(!gwp_acl_parse_str(&a,
 		"-A INPUT ! -s 10.0.0.0/8 -j REJECT\n"));
-	s = sa4("10.5.5.5", 0);
+	s = gwp_test_addr("10.5.5.5", 0);
 	assert(in(a, &s, 0, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
-	s = sa4("8.8.8.8", 0);
+	s = gwp_test_addr("8.8.8.8", 0);
 	assert(in(a, &s, 0, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
 	gwp_acl_destroy(a);
 }
@@ -234,11 +228,11 @@ static noinline void test_input_and_proto(void)
 	assert(!gwp_acl_parse_str(&a,
 		"-P INPUT REJECT\n"
 		"-A INPUT -s 192.168.0.0/16 -p tcp -j ACCEPT\n"));
-	s = sa4("192.168.1.1", 0);
+	s = gwp_test_addr("192.168.1.1", 0);
 	assert(in(a, &s, 0, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
 	/* Same source but udp: the tcp rule does not match -> default REJECT. */
 	assert(in(a, &s, 0, GWP_ACL_PROTO_UDP) == GWP_ACL_REJECT);
-	s = sa4("8.8.8.8", 0);
+	s = gwp_test_addr("8.8.8.8", 0);
 	assert(in(a, &s, 0, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
 	gwp_acl_destroy(a);
 }
@@ -273,7 +267,7 @@ static noinline void test_domain(void)
 	a = NULL;
 	assert(!gwp_acl_parse_str(&a,
 		"-A OUTPUT --dports 80 -j REJECT\n-P OUTPUT ACCEPT\n"));
-	s = sa4("1.2.3.4", 80);
+	s = gwp_test_addr("1.2.3.4", 80);
 	assert(out(a, &s, "example.com", 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
 	assert(out(a, &s, "example.com", 81, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
 	gwp_acl_destroy(a);
@@ -335,7 +329,7 @@ static noinline void test_regexp_limit(void)
 static noinline void test_user(void)
 {
 	struct gwp_acl *a = NULL;
-	struct gwp_sockaddr s = sa4("1.2.3.4", 80);
+	struct gwp_sockaddr s = gwp_test_addr("1.2.3.4", 80);
 
 	/* Exact, case-sensitive username; unauthenticated never matches. */
 	assert(!gwp_acl_parse_str(&a,
@@ -370,241 +364,176 @@ static noinline void test_user(void)
 #endif
 }
 
+/*
+ * Load @rules, evaluate OUTPUT for a TCP connection to @ip:@port (an IPv6
+ * literal is told by its ':'), assert the verdict is @want and return the
+ * request with what the rules recorded in it. Its target pointer is dead by
+ * then; the DNAT, MARK and BIND results are values held in the copy.
+ */
+static noinline struct gwp_acl_req eval_rules(const char *rules,
+					      const char *ip, uint16_t port,
+					      enum gwp_acl_verdict want)
+{
+	struct gwp_sockaddr t = gwp_test_addr(ip, port);
+	struct gwp_acl_req req = { .target = &t, .dport = port,
+				   .proto = GWP_ACL_PROTO_TCP };
+	struct gwp_acl *a = NULL;
+
+	assert(!gwp_acl_parse_str(&a, rules));
+	assert(gwp_acl_eval_output(a, &req) == want);
+	gwp_acl_destroy(a);
+	return req;
+}
+
 static noinline void test_mark(void)
 {
-	struct gwp_sockaddr t = sa4("1.2.3.4", 80);
-	struct gwp_acl *a = NULL;
 	struct gwp_acl_req req;
 
 	/* MARK is a composable modifier: it records the fwmark (hex accepted)
 	 * and eval keeps matching to reach a terminal rule / the policy. */
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -d 1.2.3.4 -j MARK --set-mark 0x64\n"
-		"-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j MARK --set-mark 0x64\n"
+			 "-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.mark_set && req.mark == 100);
-	gwp_acl_destroy(a);
 
 	/* A non-matching MARK rule leaves the request unmarked. */
-	a = NULL;
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -d 9.9.9.9 -j MARK --set-mark 7\n"
-		"-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
+	req = eval_rules("-A OUTPUT -d 9.9.9.9 -j MARK --set-mark 7\n"
+			 "-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(!req.mark_set);
-	gwp_acl_destroy(a);
 
 	/* Last MARK wins; a later terminal REJECT still decides the verdict. */
-	a = NULL;
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -d 1.2.3.4 -j MARK --set-mark 1\n"
-		"-A OUTPUT -d 1.2.3.4 -j MARK --set-mark 2\n"
-		"-A OUTPUT -d 1.2.3.4 -j REJECT\n"
-		"-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_REJECT);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j MARK --set-mark 1\n"
+			 "-A OUTPUT -d 1.2.3.4 -j MARK --set-mark 2\n"
+			 "-A OUTPUT -d 1.2.3.4 -j REJECT\n"
+			 "-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_REJECT);
 	assert(req.mark_set && req.mark == 2);
-	gwp_acl_destroy(a);
 
 	/*
 	 * --accept makes MARK terminal: the mark is recorded and traversal
 	 * stops, so the REJECT below it -- which decides the verdict in the
 	 * case above -- is never reached.
 	 */
-	a = NULL;
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -d 1.2.3.4 -j MARK --set-mark 1 --accept\n"
-		"-A OUTPUT -d 1.2.3.4 -j MARK --set-mark 2\n"
-		"-A OUTPUT -d 1.2.3.4 -j REJECT\n"
-		"-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j MARK --set-mark 1 --accept\n"
+			 "-A OUTPUT -d 1.2.3.4 -j MARK --set-mark 2\n"
+			 "-A OUTPUT -d 1.2.3.4 -j REJECT\n"
+			 "-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.mark_set && req.mark == 1);	/* not overridden by the 2 */
-	gwp_acl_destroy(a);
 
 	/* Token order is free: --accept may come before its -j. */
-	a = NULL;
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -d 1.2.3.4 --accept -j MARK --set-mark 9\n"
-		"-A OUTPUT -d 1.2.3.4 -j REJECT\n"
-		"-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 --accept -j MARK --set-mark 9\n"
+			 "-A OUTPUT -d 1.2.3.4 -j REJECT\n"
+			 "-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.mark_set && req.mark == 9);
-	gwp_acl_destroy(a);
 
 	/* --accept only fires when the rule actually matches. */
-	a = NULL;
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -d 9.9.9.9 -j MARK --set-mark 5 --accept\n"
-		"-A OUTPUT -d 1.2.3.4 -j REJECT\n"
-		"-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_REJECT);
+	req = eval_rules("-A OUTPUT -d 9.9.9.9 -j MARK --set-mark 5 --accept\n"
+			 "-A OUTPUT -d 1.2.3.4 -j REJECT\n"
+			 "-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_REJECT);
 	assert(!req.mark_set);
-	gwp_acl_destroy(a);
 }
 
 static noinline void test_bind(void)
 {
-	struct gwp_sockaddr t = sa4("1.2.3.4", 80);
-	struct gwp_acl *a = NULL;
 	struct gwp_acl_req req;
-	char ip[64];
 
 	/* BIND records a source address (with port) and interface, and keeps
 	 * matching (composable modifier). */
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -d 1.2.3.4 -j BIND --to-source 10.0.0.2:5000 --to-iface wg0\n"
-		"-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j BIND --to-source 10.0.0.2:5000 --to-iface wg0\n"
+			 "-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.bind.set && req.bind.have_src);
 	assert(!strcmp(req.bind.iface, "wg0"));
 	assert(req.bind.src.i4.sin_family == AF_INET);
-	assert(inet_ntop(AF_INET, &req.bind.src.i4.sin_addr, ip, sizeof(ip)));
-	assert(!strcmp(ip, "10.0.0.2") && ntohs(req.bind.src.i4.sin_port) == 5000);
-	gwp_acl_destroy(a);
+	assert_addr(&req.bind.src, AF_INET, "10.0.0.2", 5000);
 
 	/* Interface-only bind. */
-	a = NULL;
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -j BIND --to-iface eth1\n-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
+	req = eval_rules("-A OUTPUT -j BIND --to-iface eth1\n-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.bind.set && !req.bind.have_src && !strcmp(req.bind.iface, "eth1"));
-	gwp_acl_destroy(a);
 
 	/* Bracketed IPv6 source with a port; source-only bind. */
-	a = NULL;
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -j BIND --to-source [2001:db8::1]:443\n"
-		"-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
+	req = eval_rules("-A OUTPUT -j BIND --to-source [2001:db8::1]:443\n"
+			 "-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.bind.set && req.bind.have_src && req.bind.iface[0] == '\0');
 	assert(req.bind.src.i6.sin6_family == AF_INET6);
 	assert(ntohs(req.bind.src.i6.sin6_port) == 443);
-	gwp_acl_destroy(a);
 
 	/* Composable: BIND then a terminal REJECT still records the bind. */
-	a = NULL;
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -d 1.2.3.4 -j BIND --to-iface eth0\n"
-		"-A OUTPUT -d 1.2.3.4 -j REJECT\n-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_REJECT);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j BIND --to-iface eth0\n"
+			 "-A OUTPUT -d 1.2.3.4 -j REJECT\n-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_REJECT);
 	assert(req.bind.set && !strcmp(req.bind.iface, "eth0"));
-	gwp_acl_destroy(a);
 
 	/*
 	 * The same pair with --accept: identical rules, opposite verdict,
 	 * because BIND now terminates instead of falling through.
 	 */
-	a = NULL;
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -d 1.2.3.4 -j BIND --to-iface eth0 --accept\n"
-		"-A OUTPUT -d 1.2.3.4 -j REJECT\n-P OUTPUT ACCEPT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j BIND --to-iface eth0 --accept\n"
+			 "-A OUTPUT -d 1.2.3.4 -j REJECT\n-P OUTPUT ACCEPT\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.bind.set && !strcmp(req.bind.iface, "eth0"));
-	gwp_acl_destroy(a);
 
 	/* --accept alongside a source spec, and against a REJECT policy. */
-	a = NULL;
-	assert(!gwp_acl_parse_str(&a,
-		"-A OUTPUT -d 1.2.3.4 -j BIND --to-source 10.0.0.9 --accept\n"
-		"-P OUTPUT REJECT\n"));
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j BIND --to-source 10.0.0.9 --accept\n"
+			 "-P OUTPUT REJECT\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.bind.set && req.bind.have_src);
-	gwp_acl_destroy(a);
-}
-
-/* Evaluate one OUTPUT DNAT rule against target @ip:@port; return the req. */
-static noinline struct gwp_acl_req dnat_eval(const char *rule, const char *ip,
-				    uint16_t port, bool v6)
-{
-	struct gwp_acl *a = NULL;
-	struct gwp_sockaddr t = v6 ? sa6(ip, port) : sa4(ip, port);
-	struct gwp_acl_req req = { .target = &t, .dport = port,
-				  .proto = GWP_ACL_PROTO_TCP };
-
-	assert(!gwp_acl_parse_str(&a, rule));
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
-	gwp_acl_destroy(a);
-	return req;
 }
 
 static noinline void test_dnat(void)
 {
 	struct gwp_acl_req req;
-	char ip[64];
 
 	/* Rewrite both address and port. */
-	req = dnat_eval("-A OUTPUT -d 1.2.3.4 -j DNAT --to 5.6.7.8:9999\n",
-			"1.2.3.4", 80, false);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j DNAT --to 5.6.7.8:9999\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.dnat_applied && req.dnat.i4.sin_family == AF_INET);
-	assert(inet_ntop(AF_INET, &req.dnat.i4.sin_addr, ip, sizeof(ip)));
-	assert(!strcmp(ip, "5.6.7.8") && ntohs(req.dnat.i4.sin_port) == 9999);
+	assert_addr(&req.dnat, AF_INET, "5.6.7.8", 9999);
 
 	/* Address only: port carried over from the target. */
-	req = dnat_eval("-A OUTPUT -d 1.2.3.4 -j DNAT --to 5.6.7.8\n",
-			"1.2.3.4", 80, false);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j DNAT --to 5.6.7.8\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.dnat_applied);
-	assert(inet_ntop(AF_INET, &req.dnat.i4.sin_addr, ip, sizeof(ip)));
-	assert(!strcmp(ip, "5.6.7.8") && ntohs(req.dnat.i4.sin_port) == 80);
+	assert_addr(&req.dnat, AF_INET, "5.6.7.8", 80);
 
 	/* Port only: address carried over from the target. */
-	req = dnat_eval("-A OUTPUT -d 1.2.3.4 -j DNAT --to :4444\n",
-			"1.2.3.4", 80, false);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j DNAT --to :4444\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.dnat_applied);
-	assert(inet_ntop(AF_INET, &req.dnat.i4.sin_addr, ip, sizeof(ip)));
-	assert(!strcmp(ip, "1.2.3.4") && ntohs(req.dnat.i4.sin_port) == 4444);
+	assert_addr(&req.dnat, AF_INET, "1.2.3.4", 4444);
 
 	/* Port only on an IPv6 target: address preserved, family stays v6. */
-	req = dnat_eval("-A OUTPUT -d 2001:db8::1 -j DNAT --to :4444\n",
-			"2001:db8::1", 443, true);
+	req = eval_rules("-A OUTPUT -d 2001:db8::1 -j DNAT --to :4444\n",
+			 "2001:db8::1", 443, GWP_ACL_ACCEPT);
 	assert(req.dnat_applied && req.dnat.i6.sin6_family == AF_INET6);
-	assert(inet_ntop(AF_INET6, &req.dnat.i6.sin6_addr, ip, sizeof(ip)));
-	assert(!strcmp(ip, "2001:db8::1") && ntohs(req.dnat.i6.sin6_port) == 4444);
+	assert_addr(&req.dnat, AF_INET6, "2001:db8::1", 4444);
 
 	/* IPv6 address+port rewrite via bracket form. */
-	req = dnat_eval("-A OUTPUT -d 1.2.3.4 -j DNAT --to [2001:db8::2]:5555\n",
-			"1.2.3.4", 80, false);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j DNAT --to [2001:db8::2]:5555\n",
+			 "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.dnat_applied && req.dnat.i6.sin6_family == AF_INET6);
-	assert(inet_ntop(AF_INET6, &req.dnat.i6.sin6_addr, ip, sizeof(ip)));
-	assert(!strcmp(ip, "2001:db8::2") && ntohs(req.dnat.i6.sin6_port) == 5555);
+	assert_addr(&req.dnat, AF_INET6, "2001:db8::2", 5555);
 
 	/* A non-matching target is not rewritten. */
-	req = dnat_eval("-A OUTPUT -d 1.2.3.4 -j DNAT --to :4444\n"
-			"-P OUTPUT ACCEPT\n", "9.9.9.9", 80, false);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j DNAT --to :4444\n"
+			 "-P OUTPUT ACCEPT\n", "9.9.9.9", 80, GWP_ACL_ACCEPT);
 	assert(!req.dnat_applied);
 
 	/*
 	 * DNAT is terminal: a later matching REJECT must not be reached, so the
 	 * verdict is ACCEPT and the rewrite still applies.
 	 */
-	req = dnat_eval("-A OUTPUT -d 1.2.3.4 -j DNAT --to 5.6.7.8\n"
-			"-A OUTPUT -d 1.2.3.4 -j REJECT\n"
-			"-P OUTPUT REJECT\n", "1.2.3.4", 80, false);
+	req = eval_rules("-A OUTPUT -d 1.2.3.4 -j DNAT --to 5.6.7.8\n"
+			 "-A OUTPUT -d 1.2.3.4 -j REJECT\n"
+			 "-P OUTPUT REJECT\n", "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	assert(req.dnat_applied);
-	assert(inet_ntop(AF_INET, &req.dnat.i4.sin_addr, ip, sizeof(ip)));
-	assert(!strcmp(ip, "5.6.7.8"));
+	assert_addr(&req.dnat, AF_INET, "5.6.7.8", -1);
 
 	/*
 	 * A domain-only request (no resolved IP, as with a socks5h upstream) can
@@ -623,8 +552,7 @@ static noinline void test_dnat(void)
 		q.proto = GWP_ACL_PROTO_TCP;
 		assert(gwp_acl_eval_output(a, &q) == GWP_ACL_ACCEPT);
 		assert(q.dnat_applied && q.dnat.i4.sin_family == AF_INET);
-		assert(inet_ntop(AF_INET, &q.dnat.i4.sin_addr, ip, sizeof(ip)));
-		assert(!strcmp(ip, "10.1.2.3") && ntohs(q.dnat.i4.sin_port) == 8443);
+		assert_addr(&q.dnat, AF_INET, "10.1.2.3", 8443);
 		gwp_acl_destroy(a);
 	}
 }
@@ -640,9 +568,9 @@ static noinline void test_comments_and_default_policy(void)
 		"   \n"
 		"-P OUTPUT REJECT   # trailing comment\n"
 		"-A OUTPUT -d 8.8.8.8/32 -j ACCEPT\n"));
-	s = sa4("8.8.8.8", 53);
+	s = gwp_test_addr("8.8.8.8", 53);
 	assert(out(a, &s, NULL, 53, GWP_ACL_PROTO_UDP) == GWP_ACL_ACCEPT);
-	s = sa4("1.1.1.1", 53);		/* no match -> default REJECT */
+	s = gwp_test_addr("1.1.1.1", 53);	/* no match -> default REJECT */
 	assert(out(a, &s, NULL, 53, GWP_ACL_PROTO_UDP) == GWP_ACL_REJECT);
 	gwp_acl_destroy(a);
 
@@ -654,7 +582,7 @@ static noinline void test_comments_and_default_policy(void)
 		"-A OUTPUT -m user --user ops#1 -j REJECT #ops#1 only\n"
 		"#-A OUTPUT -j REJECT\n"
 		"\t# indented comment\n"));
-	s = sa4("1.2.3.4", 80);
+	s = gwp_test_addr("1.2.3.4", 80);
 	assert(out_user(a, &s, "ops#1", 80) == GWP_ACL_REJECT);
 	assert(out_user(a, &s, "ops", 80) == GWP_ACL_ACCEPT);
 	gwp_acl_destroy(a);
@@ -668,9 +596,32 @@ static noinline void test_comments_and_default_policy(void)
 #endif
 
 	/* NULL ACL and empty ruleset both allow everything. */
-	s = sa4("1.2.3.4", 1);
+	s = gwp_test_addr("1.2.3.4", 1);
 	assert(out(NULL, &s, NULL, 1, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
 	assert(in(NULL, &s, 1, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
+}
+
+/*
+ * gwp_acl_parse_str() with what it writes to stderr dropped: a text meant to
+ * fail logs its bad line, and a random -j UPSTREAM rule with a -d draws a
+ * warning each time. Expected diagnostics in "make test" output would only
+ * look like test failures.
+ */
+static int parse_quiet(struct gwp_acl **a, const char *text)
+{
+	int saved, null, r;
+
+	fflush(stderr);
+	saved = dup(STDERR_FILENO);
+	null = open("/dev/null", O_WRONLY);
+	assert(saved >= 0 && null >= 0);
+	assert(dup2(null, STDERR_FILENO) == STDERR_FILENO);
+	close(null);
+	r = gwp_acl_parse_str(a, text);
+	fflush(stderr);
+	assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+	close(saved);
+	return r;
 }
 
 static noinline void test_parse_errors(void)
@@ -803,68 +754,28 @@ static noinline void test_parse_errors(void)
 		"-A OUTPUT -d 1.2.3.4 -j DNAT --to 5.6.7.8:0x50\n", /* hex DNAT port */
 		"-A WEIRD -d 1.2.3.4 -j REJECT\n",	    /* bad chain */
 		"garbage line\n",			    /* not -P/-A */
+		/* --domain-regexp still needs the -m domain module first. */
+		"-A OUTPUT --domain-regexp x -j REJECT\n",
+		/* -m user is OUTPUT-only; --user needs it and takes no dupes. */
+		"-A OUTPUT --user alice -j REJECT\n",	    /* no -m user */
+		"-A INPUT -m user --user alice -j REJECT\n",	    /* INPUT */
+		"-A OUTPUT -m user --user a --user b -j REJECT\n", /* dup */
+#ifdef CONFIG_PCRE
+		/* A malformed pattern; exact + regexp for one field. */
+		"-A OUTPUT -m domain --domain-regexp ( -j REJECT\n",
+		"-A OUTPUT -m domain --domain a --domain-regexp b -j REJECT\n",
+#else
+		/* Without --use-pcre the regexp options are rejected outright. */
+		"-A OUTPUT -m user --user-regexp x -j REJECT\n",
+		"-A OUTPUT -m domain --domain-regexp x -j REJECT\n",
+#endif
 	};
 	size_t i;
-	int saved, devnull;
 
-	/*
-	 * These cases are meant to fail parsing, and the parser logs each bad
-	 * line to stderr. Silence stderr for the loop so the expected
-	 * diagnostics do not look like test failures in "make test" output.
-	 */
-	fflush(stderr);
-	saved = dup(STDERR_FILENO);
-	devnull = open("/dev/null", O_WRONLY);
-	if (saved >= 0 && devnull >= 0)
-		dup2(devnull, STDERR_FILENO);
-
-	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+	for (i = 0; i < ARRAY_SIZE(bad); i++) {
 		a = (void *)0x1;
-		assert(gwp_acl_parse_str(&a, bad[i]) < 0);
+		assert(parse_quiet(&a, bad[i]) < 0);
 	}
-
-	/* --domain-regexp still needs the -m domain module loaded first. */
-	a = (void *)0x1;
-	assert(gwp_acl_parse_str(&a,
-		"-A OUTPUT --domain-regexp x -j REJECT\n") < 0);
-
-	/* -m user is OUTPUT-only; --user needs the module and rejects dupes. */
-	a = (void *)0x1;
-	assert(gwp_acl_parse_str(&a,
-		"-A OUTPUT --user alice -j REJECT\n") < 0);		/* no -m user */
-	a = (void *)0x1;
-	assert(gwp_acl_parse_str(&a,
-		"-A INPUT -m user --user alice -j REJECT\n") < 0);	/* INPUT */
-	a = (void *)0x1;
-	assert(gwp_acl_parse_str(&a,
-		"-A OUTPUT -m user --user a --user b -j REJECT\n") < 0);	/* dup */
-#ifndef CONFIG_PCRE
-	a = (void *)0x1;
-	assert(gwp_acl_parse_str(&a,
-		"-A OUTPUT -m user --user-regexp x -j REJECT\n") < 0);	/* no pcre */
-#endif
-#ifdef CONFIG_PCRE
-	/* A malformed pattern, and mixing exact + regexp for one field, fail. */
-	a = (void *)0x1;
-	assert(gwp_acl_parse_str(&a,
-		"-A OUTPUT -m domain --domain-regexp ( -j REJECT\n") < 0);
-	a = (void *)0x1;
-	assert(gwp_acl_parse_str(&a,
-		"-A OUTPUT -m domain --domain a --domain-regexp b -j REJECT\n") < 0);
-#else
-	/* Without --use-pcre the regexp option is rejected outright. */
-	a = (void *)0x1;
-	assert(gwp_acl_parse_str(&a,
-		"-A OUTPUT -m domain --domain-regexp x -j REJECT\n") < 0);
-#endif
-
-	fflush(stderr);
-	if (saved >= 0)
-		dup2(saved, STDERR_FILENO);
-	if (devnull >= 0)
-		close(devnull);
-	if (saved >= 0)
-		close(saved);
 }
 
 /*
@@ -915,39 +826,33 @@ static noinline void test_index_first_match(void)
 	/* 12 + 8 OUTPUT rules in two runs, 8 INPUT rules in one. */
 	assert(gwp_acl_nr_indexed(a) == 12 + 8 + 8);
 
-	t = sa4("10.1.2.3", 80);
-	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
-	t = sa4("192.0.2.9", 80);
-	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	t = sa6("2001:db8::1", 80);
-	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	t = sa4mapped("198.51.100.20", 80);
-	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	t = sa4("198.51.100.20", 80);
-	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	t = sa4("198.51.101.20", 80);
-	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "10.1.2.3", 80) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "192.0.2.9", 80) == GWP_ACL_REJECT);
+	assert(out_ip(a, "2001:db8::1", 80) == GWP_ACL_REJECT);
+	assert(out_mapped(a, "198.51.100.20", 80) == GWP_ACL_REJECT);
+	assert(out_ip(a, "198.51.100.20", 80) == GWP_ACL_REJECT);
+	assert(out_ip(a, "198.51.101.20", 80) == GWP_ACL_ACCEPT);
 
 	/* Domains: case-insensitive, first rule wins, none without a name. */
-	t = sa4("93.184.216.34", 80);
+	t = gwp_test_addr("93.184.216.34", 80);
 	assert(out(a, &t, "BAD.example", 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
 	assert(out(a, &t, "bad.example.", 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
 	assert(out(a, NULL, "bad.example", 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
 
 	/* An address rule before a domain rule of the same run wins. */
-	t = sa4("192.0.2.1", 80);
+	t = gwp_test_addr("192.0.2.1", 80);
 	assert(out(a, &t, "bad.example", 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	t = sa4("10.0.0.1", 80);
+	t = gwp_test_addr("10.0.0.1", 80);
 	assert(out(a, &t, "bad.example", 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
 
 	/* DNAT and MARK --accept from an indexed rule. */
-	t = sa4("203.0.113.7", 443);
+	t = gwp_test_addr("203.0.113.7", 443);
 	memset(&req, 0, sizeof(req));
 	req.target = &t;
 	req.dport = 443;
 	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
 	assert(req.dnat_applied && req.dnat.i4.sin_port == htons(8080));
-	t = sa4("93.184.216.34", 443);
+	t = gwp_test_addr("93.184.216.34", 443);
 	memset(&req, 0, sizeof(req));
 	req.target = &t;
 	req.domain = "Marked.Example";
@@ -956,7 +861,7 @@ static noinline void test_index_first_match(void)
 	assert(req.mark_set && req.mark == 7 && !req.dnat_applied);
 
 	/* -s in OUTPUT needs the client address. */
-	c = sa4("100.64.1.1", 5555);
+	c = gwp_test_addr("100.64.1.1", 5555);
 	memset(&req, 0, sizeof(req));
 	req.target = &t;
 	req.client = &c;
@@ -966,17 +871,17 @@ static noinline void test_index_first_match(void)
 	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
 
 	/* The rule that breaks the run is still tested in its place. */
-	t = sa4("172.16.1.1", 443);
+	t = gwp_test_addr("172.16.1.1", 443);
 	assert(out(a, &t, NULL, 443, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
 	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
 	assert(out(a, NULL, "x.example", 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
 
 	/* INPUT: the broad REJECT comes first. */
-	c = sa4("10.9.1.1", 1234);
+	c = gwp_test_addr("10.9.1.1", 1234);
 	assert(in(a, &c, 1234, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
-	c = sa4("192.0.2.1", 1234);
+	c = gwp_test_addr("192.0.2.1", 1234);
 	assert(in(a, &c, 1234, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
-	c = sa4("192.0.2.2", 1234);
+	c = gwp_test_addr("192.0.2.2", 1234);
 	assert(in(a, &c, 1234, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
 	gwp_acl_destroy(a);
 
@@ -998,10 +903,7 @@ static uint32_t rnd_state;
 
 static uint32_t rnd(uint32_t n)
 {
-	rnd_state ^= rnd_state << 13;
-	rnd_state ^= rnd_state >> 17;
-	rnd_state ^= rnd_state << 5;
-	return rnd_state % n;
+	return gwp_up_rand(&rnd_state) % n;
 }
 
 static const char *const rnd_v4_nets[] = {
@@ -1028,8 +930,6 @@ static const char *const rnd_doms[] = {
 	"xn--bcher-kva.example", "e.example",
 };
 
-#define NELEM(x) (sizeof(x) / sizeof((x)[0]))
-
 static const char *rnd_case(const char *s, char *buf)
 {
 	size_t i;
@@ -1049,8 +949,8 @@ static const char *rnd_case(const char *s, char *buf)
 
 static const char *rnd_net(void)
 {
-	return rnd(4) ? rnd_v4_nets[rnd(NELEM(rnd_v4_nets))]
-		      : rnd_v6_nets[rnd(NELEM(rnd_v6_nets))];
+	return rnd(4) ? rnd_v4_nets[rnd(ARRAY_SIZE(rnd_v4_nets))]
+		      : rnd_v6_nets[rnd(ARRAY_SIZE(rnd_v6_nets))];
 }
 
 static const char *rnd_action(char *buf, bool output, bool terminal)
@@ -1065,7 +965,8 @@ static const char *rnd_action(char *buf, bool output, bool terminal)
 
 	if (!output)
 		return rnd(2) ? "-j ACCEPT" : "-j REJECT";
-	strcpy(buf, out_acts[rnd(terminal || rnd(4) ? 7 : NELEM(out_acts))]);
+	strcpy(buf,
+	       out_acts[rnd(terminal || rnd(4) ? 7 : ARRAY_SIZE(out_acts))]);
 	return buf;
 }
 
@@ -1082,7 +983,7 @@ static char *rnd_rule(char *p, bool output, bool indexable)
 	uint32_t kind;
 
 	if (indexable)
-		kind = output ? ikinds[rnd(NELEM(ikinds))] : 0;
+		kind = output ? ikinds[rnd(ARRAY_SIZE(ikinds))] : 0;
 	else
 		kind = rnd(output ? 11 : 6);
 
@@ -1110,7 +1011,8 @@ static char *rnd_rule(char *p, bool output, bool indexable)
 		break;
 	case 8:
 		p += sprintf(p, "-m domain --domain %s ",
-			     rnd_case(rnd_doms[rnd(NELEM(rnd_doms))], cbuf));
+			     rnd_case(rnd_doms[rnd(ARRAY_SIZE(rnd_doms))],
+				      cbuf));
 		break;
 	case 9:
 		p += sprintf(p, "! -d %s ", rnd_net());
@@ -1121,7 +1023,7 @@ static char *rnd_rule(char *p, bool output, bool indexable)
 				     rnd(2) ? 80 : 443);
 		else
 			p += sprintf(p, "-m domain ! --domain %s ",
-				     rnd_doms[rnd(NELEM(rnd_doms))]);
+				     rnd_doms[rnd(ARRAY_SIZE(rnd_doms))]);
 		break;
 	}
 	p += sprintf(p, "%s\n", act);
@@ -1133,11 +1035,14 @@ static void rnd_addr(struct gwp_sockaddr *s)
 	uint32_t k = rnd(5);
 
 	if (k < 2)
-		*s = sa4(rnd_v4_addrs[rnd(NELEM(rnd_v4_addrs))], 443);
+		*s = gwp_test_addr(rnd_v4_addrs[rnd(ARRAY_SIZE(rnd_v4_addrs))],
+				   443);
 	else if (k < 3)
-		*s = sa4mapped(rnd_v4_addrs[rnd(NELEM(rnd_v4_addrs))], 443);
+		*s = sa4mapped(rnd_v4_addrs[rnd(ARRAY_SIZE(rnd_v4_addrs))],
+			       443);
 	else
-		*s = sa6(rnd_v6_addrs[rnd(NELEM(rnd_v6_addrs))], 443);
+		*s = gwp_test_addr(rnd_v6_addrs[rnd(ARRAY_SIZE(rnd_v6_addrs))],
+				   443);
 	s->i4.sin_port = htons((uint16_t)(rnd(2) ? 80 : 443));
 }
 
@@ -1155,27 +1060,6 @@ static bool same_result(const struct gwp_acl_req *x, enum gwp_acl_verdict vx,
 	if (x->bind.set && memcmp(&x->bind, &y->bind, sizeof(x->bind)))
 		return false;
 	return true;
-}
-
-/*
- * gwp_acl_parse_str() with its warnings dropped: a random -j UPSTREAM rule
- * with a -d draws one each time.
- */
-static int parse_quiet(struct gwp_acl **a, const char *text)
-{
-	int saved, null, r;
-
-	fflush(stderr);
-	saved = dup(STDERR_FILENO);
-	null = open("/dev/null", O_WRONLY);
-	assert(saved >= 0 && null >= 0);
-	assert(dup2(null, STDERR_FILENO) == STDERR_FILENO);
-	close(null);
-	r = gwp_acl_parse_str(a, text);
-	fflush(stderr);
-	assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
-	close(saved);
-	return r;
 }
 
 /*
@@ -1239,8 +1123,10 @@ static noinline void test_index_matches_linear(void)
 			memset(&x, 0, sizeof(x));
 			x.target = rnd(6) ? &t : NULL;
 			x.client = rnd(6) ? &c : NULL;
-			x.domain = rnd(3) ? rnd_case(rnd_doms[rnd(NELEM(rnd_doms))], dbuf)
-					  : NULL;
+			x.domain = rnd(3)
+				? rnd_case(rnd_doms[rnd(ARRAY_SIZE(rnd_doms))],
+					   dbuf)
+				: NULL;
 			x.dport = (uint16_t)(rnd(2) ? 80 : 443);
 			x.sport = (uint16_t)rnd(3000);
 			x.proto = (uint8_t)rnd(2);
@@ -1302,20 +1188,14 @@ static noinline void test_domain_only_target_criteria(void)
 /* Load "-j MARK --set-mark @v" and return the mark an evaluation sets. */
 static noinline uint32_t mark_of(const char *v)
 {
-	struct gwp_sockaddr t = sa4("1.2.3.4", 80);
-	struct gwp_acl *a = NULL;
 	struct gwp_acl_req req;
 	char *rules;
 
 	assert(asprintf(&rules, "-A OUTPUT -j MARK --set-mark %s\n"
 			"-P OUTPUT ACCEPT\n", v) > 0);
-	assert(!gwp_acl_parse_str(&a, rules));
+	req = eval_rules(rules, "1.2.3.4", 80, GWP_ACL_ACCEPT);
 	free(rules);
-	memset(&req, 0, sizeof(req));
-	req.target = &t; req.dport = 80; req.proto = GWP_ACL_PROTO_TCP;
-	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
 	assert(req.mark_set);
-	gwp_acl_destroy(a);
 	return req.mark;
 }
 
@@ -1325,7 +1205,7 @@ static noinline uint32_t mark_of(const char *v)
  */
 static noinline uint64_t nth_hits(const char *every, const char *packet)
 {
-	struct gwp_sockaddr t = sa4("1.2.3.4", 443);
+	struct gwp_sockaddr t = gwp_test_addr("1.2.3.4", 443);
 	struct gwp_acl *a = NULL;
 	uint64_t hits = 0;
 	char *rules;
@@ -1364,7 +1244,7 @@ static uint64_t nth_mask(int n, int p)
  */
 static noinline void test_number_bases(void)
 {
-	struct gwp_sockaddr t = sa4("10.1.2.3", 80);
+	struct gwp_sockaddr t = gwp_test_addr("10.1.2.3", 80);
 	struct gwp_acl *a = NULL;
 
 	assert(mark_of("0") == 0);
@@ -1392,8 +1272,7 @@ static noinline void test_number_bases(void)
 	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
 	assert(out(a, &t, NULL, 444, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
 	assert(out(a, &t, NULL, 64, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
-	t = sa4("11.1.2.3", 80);
-	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_ACCEPT);
+	assert(out_ip(a, "11.1.2.3", 80) == GWP_ACL_ACCEPT);
 	gwp_acl_destroy(a);
 }
 
@@ -1405,7 +1284,7 @@ static noinline void test_number_bases(void)
 static void test_statistic_nth(void)
 {
 	struct gwp_acl *a = NULL;
-	struct gwp_sockaddr t = sa4("1.2.3.4", 443);
+	struct gwp_sockaddr t = gwp_test_addr("1.2.3.4", 443);
 	int i, hits;
 
 	/* Every 3rd, default offset 0: exactly one third, and it leads. */
@@ -1464,7 +1343,7 @@ static void test_statistic_nth(void)
 static void test_statistic_counts_only_matches(void)
 {
 	struct gwp_acl *a = NULL;
-	struct gwp_sockaddr t = sa4("1.2.3.4", 0);
+	struct gwp_sockaddr t = gwp_test_addr("1.2.3.4", 0);
 	int i, hits = 0;
 
 	assert(!gwp_acl_parse_str(&a,
@@ -1494,7 +1373,7 @@ static void test_statistic_counts_only_matches(void)
 static void test_statistic_load_balance(void)
 {
 	struct gwp_acl *a = NULL;
-	struct gwp_sockaddr t = sa4("1.2.3.4", 443);
+	struct gwp_sockaddr t = gwp_test_addr("1.2.3.4", 443);
 	int i, seen[3] = { 0, 0, 0 };
 
 	assert(!gwp_acl_parse_str(&a,
@@ -1529,7 +1408,7 @@ static void test_statistic_load_balance(void)
 static void test_statistic_equal_every_is_uneven(void)
 {
 	struct gwp_acl *a = NULL;
-	struct gwp_sockaddr t = sa4("1.2.3.4", 443);
+	struct gwp_sockaddr t = gwp_test_addr("1.2.3.4", 443);
 	int i, first = 0, second = 0, rest = 0;
 
 	assert(!gwp_acl_parse_str(&a,
@@ -1566,18 +1445,11 @@ static void test_statistic_equal_every_is_uneven(void)
  */
 static char *write_tmp_rules(const char *text)
 {
-	const char *dir = getenv("TMPDIR");
-	char *path;
 	size_t len = strlen(text);
-	int fd;
+	char *path;
 
-	if (!dir || !*dir)
-		dir = "/tmp";
-	assert(asprintf(&path, "%s/gwp-acl-test.XXXXXX", dir) > 0);
-	fd = mkstemp(path);
-	assert(fd >= 0);
-	assert(write(fd, text, len) == (ssize_t)len);
-	close(fd);
+	assert(gwp_test_write_tmp(&path, "gwp-acl-test", text, len) ==
+	       (ssize_t)len);
 	return path;
 }
 
@@ -1589,7 +1461,7 @@ struct reload_reader {
 static void *reload_reader_fn(void *arg)
 {
 	struct reload_reader *rr = arg;
-	struct gwp_sockaddr t = sa4("93.184.216.34", 443);
+	struct gwp_sockaddr t = gwp_test_addr("93.184.216.34", 443);
 
 	while (!atomic_load_explicit(rr->stop, memory_order_relaxed))
 		out(rr->acl, &t, NULL, 443, GWP_ACL_PROTO_TCP);
@@ -1618,7 +1490,7 @@ static void test_reload_under_readers(void)
 	struct reload_reader rr;
 	pthread_t thr[16];
 	atomic_bool stop = false;
-	struct gwp_sockaddr t = sa4("10.1.2.3", 80);
+	struct gwp_sockaddr t = gwp_test_addr("10.1.2.3", 80);
 	struct gwp_acl *a;
 	long nr_cpu = sysconf(_SC_NPROCESSORS_ONLN);
 	size_t nr, i;
@@ -1688,7 +1560,7 @@ struct swap_reader {
 static void *swap_reader_fn(void *arg)
 {
 	struct swap_reader *sr = arg;
-	struct gwp_sockaddr t = sa4("10.1.2.3", 443);
+	struct gwp_sockaddr t = gwp_test_addr("10.1.2.3", 443);
 	while (!atomic_load_explicit(sr->stop, memory_order_relaxed)) {
 		struct gwp_acl_req req = {
 			.target = &t, .dport = 443, .proto = GWP_ACL_PROTO_TCP,
@@ -1733,13 +1605,8 @@ static void test_reload_swaps_whole_ruleset(void)
 
 	for (i = 1; i <= 200; i++) {
 		const char *txt = (i & 1) ? rb : ra;
-		size_t len = strlen(txt);
-		int fd;
 
-		fd = open(path, O_WRONLY | O_TRUNC);
-		assert(fd >= 0);
-		assert(write(fd, txt, len) == (ssize_t)len);
-		close(fd);
+		gwp_test_rewrite_file(path, txt, strlen(txt));
 		assert(!gwp_acl_reload(a));
 		assert(gwp_acl_generation(a) == i);
 	}
@@ -1762,14 +1629,19 @@ static void test_reload_swaps_whole_ruleset(void)
  */
 static void test_generation(void)
 {
-	struct gwp_sockaddr t = sa4("93.184.216.34", 53);
+	static const char good_rules[] =
+		"-P OUTPUT REJECT\n-A OUTPUT --dports 53 -j ACCEPT\n";
+	static const char bad_rules[] = "-A OUTPUT -j BOGUS\n";
+	static const char stat_rules[] =
+		"-A OUTPUT --dports 80 -m statistic --mode nth --every 2 "
+		"-j REJECT\n";
+	struct gwp_sockaddr t = gwp_test_addr("93.184.216.34", 53);
 	struct gwp_acl_req req = {
 		.target = &t, .dport = 53, .proto = GWP_ACL_PROTO_UDP,
 	};
 	struct gwp_acl *a;
 	uint32_t g0;
 	char *path;
-	int fd;
 
 	assert(gwp_acl_generation(NULL) == 0);
 	path = write_tmp_rules("-A OUTPUT --dports 53 -j REJECT\n");
@@ -1779,11 +1651,7 @@ static void test_generation(void)
 	assert(req.gen == g0 && req.cacheable);
 
 	/* A good reload moves the generation and the verdict with it. */
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	assert(write(fd, "-P OUTPUT REJECT\n-A OUTPUT --dports 53 -j ACCEPT\n",
-		     49) == 49);
-	close(fd);
+	gwp_test_rewrite_file(path, good_rules, strlen(good_rules));
 	assert(!gwp_acl_reload(a));
 	assert(gwp_acl_generation(a) != g0);
 	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
@@ -1791,19 +1659,12 @@ static void test_generation(void)
 	g0 = req.gen;
 
 	/* A failed reload keeps both the rules and the generation. */
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	assert(write(fd, "-A OUTPUT -j BOGUS\n", 19) == 19);
-	close(fd);
+	gwp_test_rewrite_file(path, bad_rules, strlen(bad_rules));
 	assert(gwp_acl_reload(a) < 0);
 	assert(gwp_acl_generation(a) == g0);
 
 	/* A statistic rule anywhere in OUTPUT makes verdicts uncacheable. */
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	assert(write(fd, "-A OUTPUT --dports 80 -m statistic --mode nth --every 2 -j REJECT\n",
-		     66) == 66);
-	close(fd);
+	gwp_test_rewrite_file(path, stat_rules, strlen(stat_rules));
 	assert(!gwp_acl_reload(a));
 	assert(gwp_acl_eval_output(a, &req) == GWP_ACL_ACCEPT);
 	assert(!req.cacheable);
@@ -1817,7 +1678,7 @@ static enum gwp_acl_verdict out_memo(struct gwp_acl *a, struct gwp_acl_memo *m,
 				     const char *dom, const char *ip,
 				     uint16_t port)
 {
-	struct gwp_sockaddr t = sa4(ip, port);
+	struct gwp_sockaddr t = gwp_test_addr(ip, port);
 	struct gwp_acl_req req = {
 		.target = &t, .domain = dom, .memo = m, .dport = port,
 		.proto = GWP_ACL_PROTO_TCP,
@@ -1896,24 +1757,18 @@ static void test_empty_chain_policy(void)
 		{ GWP_ACL_ACCEPT, GWP_ACL_ACCEPT, GWP_ACL_REJECT, GWP_ACL_ACCEPT },
 		{ GWP_ACL_ACCEPT, GWP_ACL_ACCEPT, GWP_ACL_ACCEPT, GWP_ACL_ACCEPT },
 	};
-	struct gwp_sockaddr c1 = sa4("10.1.1.1", 1234);
-	struct gwp_sockaddr c2 = sa4("192.0.2.1", 1234);
-	struct gwp_sockaddr t = sa4("93.184.216.34", 80);
+	struct gwp_sockaddr c1 = gwp_test_addr("10.1.1.1", 1234);
+	struct gwp_sockaddr c2 = gwp_test_addr("192.0.2.1", 1234);
+	struct gwp_sockaddr t = gwp_test_addr("93.184.216.34", 80);
 	struct gwp_acl *a;
 	char *path;
 	size_t i;
-	int fd;
 
 	path = write_tmp_rules(files[0]);
 	assert(!gwp_acl_create(&a, path));
-	for (i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+	for (i = 0; i < ARRAY_SIZE(files); i++) {
 		if (i) {
-			size_t len = strlen(files[i]);
-
-			fd = open(path, O_WRONLY | O_TRUNC);
-			assert(fd >= 0);
-			assert(write(fd, files[i], len) == (ssize_t)len);
-			close(fd);
+			gwp_test_rewrite_file(path, files[i], strlen(files[i]));
 			assert(!gwp_acl_reload(a));
 		}
 		assert(in(a, &c1, 1234, GWP_ACL_PROTO_TCP) == want[i][0]);
@@ -1926,14 +1781,9 @@ static void test_empty_chain_policy(void)
 	 * An empty file, as a writer that truncates and then refills the file
 	 * leaves it in between, is refused and the rules stay.
 	 */
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	assert(write(fd, files[0], strlen(files[0])) == (ssize_t)strlen(files[0]));
-	close(fd);
+	gwp_test_rewrite_file(path, files[0], strlen(files[0]));
 	assert(!gwp_acl_reload(a));
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	close(fd);
+	gwp_test_rewrite_file(path, "", 0);
 	assert(gwp_acl_reload(a) == -ENODATA);
 	assert(in(a, &c1, 1234, GWP_ACL_PROTO_TCP) == want[0][0]);
 	gwp_acl_destroy(a);
@@ -1952,32 +1802,21 @@ static void test_file_nul(void)
 		"-A OUTPUT -d 192.0.2.1 -j ACCEPT\n"
 		"\0"
 		"-P OUTPUT REJECT\n";
-	struct gwp_sockaddr t = sa4("93.184.216.34", 80);
+	static const char reject_rules[] = "-P OUTPUT REJECT\n";
+	struct gwp_sockaddr t = gwp_test_addr("93.184.216.34", 80);
 	struct gwp_acl *a;
 	char *path;
-	int fd;
 
 	path = write_tmp_rules("");
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	assert(write(fd, nul_rules, sizeof(nul_rules) - 1) ==
-	       (ssize_t)sizeof(nul_rules) - 1);
-	close(fd);
+	gwp_test_rewrite_file(path, nul_rules, sizeof(nul_rules) - 1);
 	assert(gwp_acl_create(&a, path) == -EINVAL);
 
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	assert(write(fd, "-P OUTPUT REJECT\n", 17) == 17);
-	close(fd);
+	gwp_test_rewrite_file(path, reject_rules, strlen(reject_rules));
 	assert(!gwp_acl_create(&a, path));
 	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
 
 	/* A reload that meets a NUL keeps the old rules. */
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	assert(write(fd, nul_rules, sizeof(nul_rules) - 1) ==
-	       (ssize_t)sizeof(nul_rules) - 1);
-	close(fd);
+	gwp_test_rewrite_file(path, nul_rules, sizeof(nul_rules) - 1);
 	assert(gwp_acl_reload(a) == -EINVAL);
 	assert(out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP) == GWP_ACL_REJECT);
 
@@ -1993,7 +1832,7 @@ static void test_file_nul(void)
  */
 static void test_file_fifo(void)
 {
-	struct gwp_sockaddr t = sa4("93.184.216.34", 80);
+	struct gwp_sockaddr t = gwp_test_addr("93.184.216.34", 80);
 	char *path, *fifo;
 	struct gwp_acl *a;
 
@@ -2022,12 +1861,9 @@ static void test_file_fifo(void)
 /* A new empty directory for one include test; malloc'd path. */
 static char *inc_dir(void)
 {
-	const char *tmp = getenv("TMPDIR");
 	char *dir;
 
-	if (!tmp || !*tmp)
-		tmp = "/tmp";
-	assert(asprintf(&dir, "%s/gwp-acl-inc.XXXXXX", tmp) > 0);
+	assert(asprintf(&dir, "%s/gwp-acl-inc.XXXXXX", gwp_test_tmpdir()) > 0);
 	assert(mkdtemp(dir));
 	return dir;
 }
@@ -2063,29 +1899,45 @@ static void inc_rmdir(char *dir)
 	free(dir);
 }
 
-/* @acl's watched files are @dir/<each of @names>, in that order. */
-static void inc_files(struct gwp_acl *acl, const char *dir,
-		      const char *const *names, size_t nr)
+/*
+ * The entries @get (gwp_acl_file or gwp_acl_dir) lists for @acl are
+ * @dir/<each of @names> ("" for @dir itself), in that order, and no more.
+ * @what names an entry in the message on a mismatch.
+ */
+static void inc_list(struct gwp_acl *acl,
+		     const char *(*get)(const struct gwp_acl *, size_t),
+		     const char *what, const char *dir,
+		     const char *const *names, size_t nr)
 {
 	char path[PATH_MAX];
 	size_t i;
 
 	for (i = 0; i < nr; i++) {
-		snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
-		assert(gwp_acl_file(acl, i));
-		if (strcmp(gwp_acl_file(acl, i), path))
-			fprintf(stderr, "file %zu is %s, not %s\n", i,
-				gwp_acl_file(acl, i), path);
-		assert(!strcmp(gwp_acl_file(acl, i), path));
+		if (*names[i])
+			snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+		else
+			snprintf(path, sizeof(path), "%s", dir);
+		assert(get(acl, i));
+		if (strcmp(get(acl, i), path))
+			fprintf(stderr, "%s %zu is %s, not %s\n", what, i,
+				get(acl, i), path);
+		assert(!strcmp(get(acl, i), path));
 	}
-	assert(!gwp_acl_file(acl, nr));
+	if (get(acl, nr))
+		fprintf(stderr, "extra %s %s\n", what, get(acl, nr));
+	assert(!get(acl, nr));
+}
+
+/* @acl's watched files are @dir/<each of @names>, in that order. */
+static void inc_files(struct gwp_acl *acl, const char *dir,
+		      const char *const *names, size_t nr)
+{
+	inc_list(acl, gwp_acl_file, "file", dir, names, nr);
 }
 
 static enum gwp_acl_verdict inc_out(struct gwp_acl *a, const char *ip)
 {
-	struct gwp_sockaddr t = sa4(ip, 80);
-
-	return out(a, &t, NULL, 80, GWP_ACL_PROTO_TCP);
+	return out_ip(a, ip, 80);
 }
 
 /*
@@ -2156,15 +2008,45 @@ static noinline void test_include_order(void)
 	inc_rmdir(dir);
 }
 
+static void up_capture(void);
+static char *up_captured(void);
+
+/*
+ * @text as main.acl in @dir must fail to load with @err and, unless @msg is
+ * NULL, say @msg (with "%s" standing for main.acl's path). What the load says
+ * is shown only on a mismatch.
+ */
+static void inc_refused_msg(const char *dir, const char *text, int err,
+			    const char *msg)
+{
+	struct gwp_acl *a = NULL;
+	char *path = inc_write(dir, "main.acl", text), *said, *want = NULL;
+	int r;
+
+	if (msg)
+		assert(asprintf(&want, msg, path) > 0);
+	up_capture();
+	r = gwp_acl_create(&a, path);
+	said = up_captured();
+	if (r != err || (want && !strstr(said, want))) {
+		if (want)
+			fprintf(stderr, "returned %d, not %d; want \"%s\", it said:\n%s",
+				r, err, want, said);
+		else
+			fprintf(stderr, "returned %d, not %d; it said:\n%s",
+				r, err, said);
+		assert(0);
+	}
+	assert(!a);
+	free(said);
+	free(want);
+	free(path);
+}
+
 /* @text as main.acl in @dir must fail to load with @err. */
 static void inc_refused(const char *dir, const char *text, int err)
 {
-	struct gwp_acl *a = NULL;
-	char *path = inc_write(dir, "main.acl", text);
-
-	assert(gwp_acl_create(&a, path) == err);
-	assert(!a);
-	free(path);
+	inc_refused_msg(dir, text, err, NULL);
 }
 
 /*
@@ -2177,7 +2059,7 @@ static noinline void test_include_errors(void)
 	static const char nul[] = "-P OUTPUT REJECT\n\0\n";
 	char *dir = inc_dir(), *path, name[32], text[64];
 	struct gwp_acl *a = NULL;
-	int fd, i;
+	int i;
 
 	inc_put(dir, "ok.acl", "-A OUTPUT -d 192.0.2.1 -j REJECT\n");
 
@@ -2217,10 +2099,7 @@ static noinline void test_include_errors(void)
 	inc_put(dir, "empty.acl", "");
 	inc_refused(dir, "include empty.acl;\n", -ENODATA);
 	path = inc_write(dir, "nul.acl", "");
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	assert(write(fd, nul, sizeof(nul) - 1) == (ssize_t)sizeof(nul) - 1);
-	close(fd);
+	gwp_test_rewrite_file(path, nul, sizeof(nul) - 1);
 	free(path);
 	inc_refused(dir, "include nul.acl;\n", -EINVAL);
 
@@ -2373,8 +2252,7 @@ static noinline void test_include_reload(void)
  * ------------------------------------------------------------------------
  */
 
-static void up_capture(void);
-static char *up_captured(void);
+static char *up_create_said(struct gwp_acl **a, const char *path, int want);
 
 /* mkdir @dir/@name; returns the malloc'd path. */
 static char *inc_mkdir(const char *dir, const char *name)
@@ -2389,32 +2267,6 @@ static char *inc_mkdir(const char *dir, const char *name)
 static void inc_mkdir_put(const char *dir, const char *name)
 {
 	free(inc_mkdir(dir, name));
-}
-
-/*
- * @text as main.acl in @dir must fail to load with @err, and say @msg (with
- * "%s" standing for main.acl's path).
- */
-static void inc_refused_msg(const char *dir, const char *text, int err,
-			    const char *msg)
-{
-	struct gwp_acl *a = NULL;
-	char *path = inc_write(dir, "main.acl", text), *said, *want;
-	int r;
-
-	assert(asprintf(&want, msg, path) > 0);
-	up_capture();
-	r = gwp_acl_create(&a, path);
-	said = up_captured();
-	if (r != err || !strstr(said, want)) {
-		fprintf(stderr, "returned %d, not %d; want \"%s\", it said:\n%s",
-			r, err, want, said);
-		assert(0);
-	}
-	assert(!a);
-	free(said);
-	free(want);
-	free(path);
 }
 
 /* @text as main.acl in @dir loads, and its files are @names in order. */
@@ -2722,7 +2574,6 @@ static noinline void test_include_optional(void)
 	char *dir = inc_dir(), *path, *said, *want;
 	struct gwp_acl *a;
 	struct stat st;
-	int fd;
 
 	inc_mkdir_put(dir, "conf");
 	inc_put(dir, "conf/a.conf", "-A OUTPUT -d 192.0.2.1 -j REJECT\n");
@@ -2731,9 +2582,7 @@ static noinline void test_include_optional(void)
 	path = inc_write(dir, "main.acl", "-P OUTPUT ACCEPT\n"
 			 "include_optional opt.acl;\n"
 			 "-A OUTPUT -d 192.0.2.2 -j REJECT\n");
-	up_capture();
-	assert(!gwp_acl_create(&a, path));
-	said = up_captured();
+	said = up_create_said(&a, path, 0);
 	assert(asprintf(&want, "acl: %s: line 2: warning: include_optional %s/opt.acl: No such file or directory; nothing included",
 			path, dir) > 0);
 	if (!strstr(said, want)) {
@@ -2794,10 +2643,7 @@ static noinline void test_include_optional(void)
 	assert(!unlink(path));
 	inc_put(dir, "opt.acl", "");
 	inc_refused(dir, "include_optional opt.acl;\n", -ENODATA);
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	assert(write(fd, "#\n\0\n", 4) == 4);
-	close(fd);
+	gwp_test_rewrite_file(path, "#\n\0\n", 4);
 	inc_refused(dir, "include_optional opt.acl;\n", -EINVAL);
 	inc_put(dir, "opt.acl", "-A OUTPUT -j BOGUS\n");
 	inc_refused(dir, "include_optional opt.acl;\n", -EINVAL);
@@ -2834,23 +2680,7 @@ static noinline void test_include_optional(void)
 static void inc_dirs(struct gwp_acl *acl, const char *dir,
 		     const char *const *names, size_t nr)
 {
-	char path[PATH_MAX];
-	size_t i;
-
-	for (i = 0; i < nr; i++) {
-		if (*names[i])
-			snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
-		else
-			snprintf(path, sizeof(path), "%s", dir);
-		assert(gwp_acl_dir(acl, i));
-		if (strcmp(gwp_acl_dir(acl, i), path))
-			fprintf(stderr, "dir %zu is %s, not %s\n", i,
-				gwp_acl_dir(acl, i), path);
-		assert(!strcmp(gwp_acl_dir(acl, i), path));
-	}
-	if (gwp_acl_dir(acl, nr))
-		fprintf(stderr, "extra dir %s\n", gwp_acl_dir(acl, nr));
-	assert(!gwp_acl_dir(acl, nr));
+	inc_list(acl, gwp_acl_dir, "dir", dir, names, nr);
 }
 
 /*
@@ -3036,6 +2866,35 @@ static void up_check(int r, int want, const char *said)
 }
 
 /*
+ * gwp_acl_create() of @path into *@a, or gwp_acl_reload() of @a, with what it
+ * says captured: it must return @want. Returns what it said (malloc'd), for
+ * the caller to check and free.
+ */
+static char *up_create_said(struct gwp_acl **a, const char *path, int want)
+{
+	char *said;
+	int r;
+
+	up_capture();
+	r = gwp_acl_create(a, path);
+	said = up_captured();
+	up_check(r, want, said);
+	return said;
+}
+
+static char *up_reload_said(struct gwp_acl *a, int want)
+{
+	char *said;
+	int r;
+
+	up_capture();
+	r = gwp_acl_reload(a);
+	said = up_captured();
+	up_check(r, want, said);
+	return said;
+}
+
+/*
  * @text must fail to parse with @err, and the message must contain @msg (and
  * never the password "s3cret" a URL in the text may carry).
  */
@@ -3063,13 +2922,37 @@ static enum gwp_acl_verdict up_eval(struct gwp_acl *a, const char *user,
 {
 	static struct gwp_sockaddr t;
 
-	t = sa4("192.0.2.1", 80);
+	t = gwp_test_addr("192.0.2.1", 80);
 	memset(req, 0, sizeof(*req));
 	req->target = &t;
 	req->user = user;
 	req->dport = 80;
 	req->proto = GWP_ACL_PROTO_TCP;
 	return gwp_acl_eval_output(a, req);
+}
+
+/*
+ * The name of the upstream choice @u in @req: the pool's name, "DIRECT",
+ * "UNSURE", or "" for none. Only a pool choice may hold a pool. It does not
+ * release @req, so a pool's name stays valid for the caller to copy.
+ */
+static const char *up_name(const struct gwp_acl_req *req,
+			   enum gwp_acl_upstream u)
+{
+	if (u == GWP_ACL_UPSTREAM_POOL) {
+		assert(req->upstream_pool);
+		return gwp_acl_pool_name(req->upstream_pool);
+	}
+	assert(!req->upstream_pool);
+	switch (u) {
+	case GWP_ACL_UPSTREAM_DIRECT:
+		return "DIRECT";
+	case GWP_ACL_UPSTREAM_UNSURE:
+		return "UNSURE";
+	default:
+		assert(u == GWP_ACL_UPSTREAM_NONE);
+		return "";
+	}
 }
 
 /* The pool name OUTPUT chose for @user, "DIRECT", or "" for none. */
@@ -3079,22 +2962,8 @@ static const char *up_choice(struct gwp_acl *a, const char *user)
 	struct gwp_acl_req req;
 
 	assert(up_eval(a, user, &req) == GWP_ACL_ACCEPT);
-	switch (req.upstream) {
-	case GWP_ACL_UPSTREAM_NONE:
-		assert(!req.upstream_pool);
-		strcpy(name, "");
-		break;
-	case GWP_ACL_UPSTREAM_DIRECT:
-		assert(!req.upstream_pool);
-		strcpy(name, "DIRECT");
-		break;
-	default:
-		assert(req.upstream == GWP_ACL_UPSTREAM_POOL);
-		assert(req.upstream_pool);
-		snprintf(name, sizeof(name), "%s",
-			 gwp_acl_pool_name(req.upstream_pool));
-		break;
-	}
+	assert(req.upstream != GWP_ACL_UPSTREAM_UNSURE);
+	snprintf(name, sizeof(name), "%s", up_name(&req, req.upstream));
 	gwp_acl_req_release(&req);
 	assert(!req.upstream_pool && req.upstream == GWP_ACL_UPSTREAM_NONE);
 	gwp_acl_req_release(&req);
@@ -3318,7 +3187,6 @@ static noinline void test_upstream_include(void)
 {
 	char *dir = inc_dir(), *path, *said;
 	struct gwp_acl *a = NULL;
-	int r;
 
 	inc_put(dir, "pools.acl",
 		"upstream inc {\n server socks5h://10.0.0.1:1080;\n}\n"
@@ -3339,20 +3207,14 @@ static noinline void test_upstream_include(void)
 	inc_put(dir, "main.acl",
 		"upstream inc {\n server http://10.0.0.2:1;\n}\n"
 		"include pools.acl;\n");
-	up_capture();
-	r = gwp_acl_create(&a, path);
-	said = up_captured();
-	up_check(r, -EINVAL, said);
+	said = up_create_said(&a, path, -EINVAL);
 	assert(strstr(said, "pools.acl: line 1: upstream pool inc is defined twice"));
 	assert(strstr(said, "main.acl: line 4: failed to include a file"));
 	free(said);
 
 	/* An undefined pool is named with the file and line that use it. */
 	inc_put(dir, "main.acl", "include pools.acl;\n");
-	up_capture();
-	r = gwp_acl_create(&a, path);
-	said = up_captured();
-	up_check(r, -EINVAL, said);
+	said = up_create_said(&a, path, -EINVAL);
 	assert(strstr(said, "pools.acl: line 4: upstream pool top is not defined"));
 	free(said);
 
@@ -3360,19 +3222,13 @@ static noinline void test_upstream_include(void)
 	inc_put(dir, "open.acl", "upstream o {\n server http://10.0.0.2:1;\n");
 	inc_put(dir, "main.acl",
 		"include open.acl;\n}\n-A OUTPUT -j UPSTREAM --to o\n");
-	up_capture();
-	r = gwp_acl_create(&a, path);
-	said = up_captured();
-	up_check(r, -EINVAL, said);
+	said = up_create_said(&a, path, -EINVAL);
 	assert(strstr(said, "open.acl: line 1: upstream pool o is not closed"));
 	free(said);
 	inc_put(dir, "main.acl",
 		"upstream o {\n server http://10.0.0.2:1;\n"
 		"include pools.acl;\n}\n");
-	up_capture();
-	r = gwp_acl_create(&a, path);
-	said = up_captured();
-	up_check(r, -EINVAL, said);
+	said = up_create_said(&a, path, -EINVAL);
 	assert(strstr(said, "main.acl: line 3: include is not allowed inside an upstream block"));
 	free(said);
 	assert(!a);
@@ -3390,7 +3246,6 @@ static noinline void test_upstream_creds_warning(void)
 	static const char warn[] = "readable by group or others";
 	char *dir = inc_dir(), *path, *inc_path, *said, *p;
 	struct gwp_acl *a;
-	int r;
 
 	inc_path = inc_write(dir, "creds.acl",
 			     "upstream c {\n server http://u:s3cret@10.0.0.1:1;\n}\n");
@@ -3400,20 +3255,14 @@ static noinline void test_upstream_creds_warning(void)
 	inc_put(dir, "none.acl", "upstream n {\n server http://10.0.0.1:1;\n}\n");
 
 	/* 0600 everywhere: nothing to say. */
-	up_capture();
-	r = gwp_acl_create(&a, path);
-	said = up_captured();
-	up_check(r, 0, said);
+	said = up_create_said(&a, path, 0);
 	assert(!strstr(said, warn));
 	free(said);
 
 	/* Readable by others: warned once per load, reload included. */
 	assert(!chmod(inc_path, 0644));
 	assert(!chmod(path, 0640));
-	up_capture();
-	r = gwp_acl_reload(a);
-	said = up_captured();
-	up_check(r, 0, said);
+	said = up_reload_said(a, 0);
 	p = strstr(said, warn);
 	assert(p && !strstr(p + 1, warn));
 	assert(strstr(said, "creds.acl: warning: holds upstream credentials"));
@@ -3427,19 +3276,13 @@ static noinline void test_upstream_creds_warning(void)
 	 */
 	assert(!chmod(path, 0644));
 	assert(!chmod(dir, 0755));
-	up_capture();
-	r = gwp_acl_reload(a);
-	said = up_captured();
-	up_check(r, 0, said);
+	said = up_reload_said(a, 0);
 	assert(!strstr(said, "none.acl"));
 	free(said);
 
 	/* Group-readable alone counts too. */
 	assert(!chmod(inc_path, 0640));
-	up_capture();
-	r = gwp_acl_reload(a);
-	said = up_captured();
-	up_check(r, 0, said);
+	said = up_reload_said(a, 0);
 	assert(strstr(said, warn));
 	free(said);
 
@@ -3477,7 +3320,7 @@ static noinline void test_upstream_url_redact(void)
 	char buf[64];
 	size_t i;
 
-	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
 		assert(!gwp_acl_url_redact(cases[i].in, buf, sizeof(buf)));
 		assert(!strcmp(buf, cases[i].out));
 	}
@@ -3549,7 +3392,7 @@ static void *up_reader_fn(void *arg)
 {
 	struct up_reader *ur = arg;
 	struct gwp_acl_pool *held[UP_HELD] = { NULL };
-	struct gwp_sockaddr t = sa4("192.0.2.1", 80);
+	struct gwp_sockaddr t = gwp_test_addr("192.0.2.1", 80);
 	unsigned n = 0, i;
 
 	while (!atomic_load_explicit(ur->stop, memory_order_relaxed)) {
@@ -3576,15 +3419,12 @@ static void *up_reader_fn(void *arg)
 static void up_write_gen(const char *path, unsigned gen)
 {
 	char text[160];
-	int fd, len;
+	int len;
 
 	len = snprintf(text, sizeof(text),
 		       "upstream g%u {\n server http://10.0.0.1:%u;\n}\n"
 		       "-A OUTPUT -j UPSTREAM --to g%u\n", gen, gen, gen);
-	fd = open(path, O_WRONLY | O_TRUNC);
-	assert(fd >= 0);
-	assert(write(fd, text, (size_t)len) == len);
-	close(fd);
+	gwp_test_rewrite_file(path, text, (size_t)len);
 }
 
 static noinline void test_upstream_reload_readers(void)
@@ -3715,7 +3555,6 @@ static noinline void test_upstream_server_ops(void)
 	struct gwp_acl_req req;
 	struct up_srv *held;
 	struct gwp_acl *a;
-	int r;
 
 	g_up_made = 0;
 	path = inc_write(dir, "main.acl",
@@ -3755,10 +3594,7 @@ static noinline void test_upstream_server_ops(void)
 		" server http://10.0.0.5:3128;\n"
 		" server http://u:s3cret@unresolvable.invalid:3128;\n"
 		"}\n");
-	up_capture();
-	r = gwp_acl_reload(a);
-	said = up_captured();
-	up_check(r, -EINVAL, said);
+	said = up_reload_said(a, -EINVAL);
 	assert(strstr(said, "main.acl: line 3: upstream pool p server 2 (http://unresolvable.invalid:3128): the host does not resolve"));
 	assert(!strstr(said, "s3cret"));
 	free(said);
@@ -3770,10 +3606,7 @@ static noinline void test_upstream_server_ops(void)
 
 	/* With no reason given, the errno says why. */
 	inc_put(dir, "main.acl", "upstream p {\n server http://nowhy:1;\n}\n");
-	up_capture();
-	r = gwp_acl_reload(a);
-	said = up_captured();
-	up_check(r, -EINVAL, said);
+	said = up_reload_said(a, -EINVAL);
 	assert(strstr(said, "main.acl: line 2: upstream pool p server 1 (http://nowhy:1): "));
 	assert(strstr(said, strerror(EAFNOSUPPORT)));
 	free(said);
@@ -3816,7 +3649,7 @@ static const char *up_pick(struct gwp_acl *a, const char *user,
 
 	memset(&req, 0, sizeof(req));
 	if (ip) {
-		t = sa4(ip, 443);
+		t = gwp_test_addr(ip, 443);
 		req.target = &t;
 	}
 	req.domain = domain;
@@ -3825,15 +3658,7 @@ static const char *up_pick(struct gwp_acl *a, const char *user,
 	req.proto = GWP_ACL_PROTO_TCP;
 	u = gwp_acl_eval_upstream(a, &req);
 	assert(u == req.upstream && !req.upstream_only);
-	if (u == GWP_ACL_UPSTREAM_POOL)
-		snprintf(name, sizeof(name), "%s",
-			 gwp_acl_pool_name(req.upstream_pool));
-	else
-		snprintf(name, sizeof(name), "%s",
-			 u == GWP_ACL_UPSTREAM_DIRECT ? "DIRECT" :
-			 u == GWP_ACL_UPSTREAM_UNSURE ? "UNSURE" : "");
-	if (u != GWP_ACL_UPSTREAM_POOL)
-		assert(!req.upstream_pool);
+	snprintf(name, sizeof(name), "%s", up_name(&req, u));
 	gwp_acl_req_release(&req);
 	return name;
 }
@@ -3846,7 +3671,7 @@ static const char *up_pick(struct gwp_acl *a, const char *user,
  */
 static noinline void test_upstream_pick(void)
 {
-	struct gwp_sockaddr t = sa4("192.0.2.1", 443);
+	struct gwp_sockaddr t = gwp_test_addr("192.0.2.1", 443);
 	struct gwp_acl *a = NULL;
 	int i;
 
@@ -3927,7 +3752,7 @@ static noinline void test_upstream_pick(void)
 /* gwp_acl_eval_upstream() for @user with no target at all (UDP ASSOCIATE). */
 static const char *up_pick_nt(struct gwp_acl *a, const char *user)
 {
-	struct gwp_sockaddr c = sa4("198.51.100.9", 40000);
+	struct gwp_sockaddr c = gwp_test_addr("198.51.100.9", 40000);
 	struct gwp_acl_req req;
 	enum gwp_acl_upstream u;
 	const char *name;
@@ -3939,13 +3764,7 @@ static const char *up_pick_nt(struct gwp_acl *a, const char *user)
 	req.no_target = true;
 	req.proto = GWP_ACL_PROTO_TCP;
 	u = gwp_acl_eval_upstream(a, &req);
-	if (u == GWP_ACL_UPSTREAM_POOL)
-		name = gwp_acl_pool_name(req.upstream_pool);
-	else
-		name = u == GWP_ACL_UPSTREAM_DIRECT ? "DIRECT" :
-		       u == GWP_ACL_UPSTREAM_UNSURE ? "UNSURE" : "";
-	if (u != GWP_ACL_UPSTREAM_POOL)
-		assert(!req.upstream_pool);
+	name = up_name(&req, u);
 	gwp_acl_req_release(&req);
 	return name;
 }
@@ -4044,7 +3863,7 @@ static noinline void test_upstream_udp_refused(void)
 	struct gwp_acl *a = NULL;
 	size_t i;
 
-	for (i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+	for (i = 0; i < ARRAY_SIZE(rules); i++) {
 		snprintf(text, sizeof(text), "%s%s", pool, rules[i]);
 		up_refused(text, -EINVAL, "line 4: -j UPSTREAM applies to TCP; UDP never goes through an upstream");
 	}
@@ -4116,7 +3935,7 @@ static noinline void test_upstream_methods(void)
 	char text[256];
 	size_t i;
 
-	for (i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
 		snprintf(text, sizeof(text),
 			 "upstream p {\n server http://h:1;\n%s"
 			 " server http://h:2 weight=2;\n}\n"
@@ -4549,6 +4368,147 @@ static noinline void test_upstream_errors(void)
 	gwp_acl_destroy(a);
 }
 
+/*
+ * A pool server's URL takes what --upstream-proxy takes, up to its limits: a
+ * user name and a password of 255 bytes each, and 511 bytes after the scheme.
+ */
+static noinline void test_upstream_url_limits(void)
+{
+	char cred[257], *text, *p;
+	struct gwp_acl *a = NULL;
+
+	/* Both at 255 bytes would not fit in the 511: one at a time. */
+	memset(cred, 'u', 255);
+	cred[255] = '\0';
+	assert(asprintf(&text, "upstream p {\n server http://%s:p@h:1;\n}\n",
+			cred) > 0);
+	assert(!gwp_acl_parse_str(&a, text));
+	gwp_acl_destroy(a);
+	a = NULL;
+	free(text);
+	assert(asprintf(&text, "upstream p {\n server http://u:%s@h:1;\n}\n",
+			cred) > 0);
+	assert(!gwp_acl_parse_str(&a, text));
+	gwp_acl_destroy(a);
+	a = NULL;
+	free(text);
+
+	strcpy(cred + 255, "u");
+	assert(asprintf(&text, "upstream p {\n server http://%s@h:1;\n}\n",
+			cred) > 0);
+	up_refused(text, -EINVAL, "longer than 255 bytes");
+	free(text);
+
+	/*
+	 * 511 bytes after "http://", then 512: a host name is 253 characters
+	 * at most, so the credentials take up most of it.
+	 */
+	text = malloc(700);
+	assert(text);
+	p = text + sprintf(text, "upstream p {\n server http://");
+	memset(p, 'u', 255);
+	p[255] = ':';
+	memset(p + 256, 'p', 251);
+	strcpy(p + 507, "@h:1;\n}\n");
+	assert(strlen(p) == 511 + strlen(";\n}\n"));
+	assert(!gwp_acl_parse_str(&a, text));
+	gwp_acl_destroy(a);
+	memset(p + 256, 'p', 252);
+	strcpy(p + 508, "@h:1;\n}\n");
+	up_refused(text, -EINVAL, "the URL is too long");
+	free(text);
+}
+
+/* A server line with the host @host, in "http://u:s3cret@HOST:1". */
+static char *up_host_text(const char *host)
+{
+	char *text;
+
+	assert(asprintf(&text, "upstream p {\n server http://u:s3cret@%s:1;\n}\n",
+			host) > 0);
+	return text;
+}
+
+/* Fill @buf with @n labels of @len 'a's, dot-separated, and @tail after. */
+static char *up_labels(char *buf, int n, int len, const char *tail)
+{
+	char *p = buf;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		if (i)
+			*p++ = '.';
+		memset(p, 'a', (size_t)len);
+		p += len;
+	}
+	strcpy(p, tail);
+	return buf;
+}
+
+static void up_host_ok(const char *host)
+{
+	struct gwp_acl *a = NULL;
+	char *text = up_host_text(host);
+
+	if (gwp_acl_parse_str(&a, text)) {
+		fprintf(stderr, "refused the host '%s'\n", host);
+		assert(0);
+	}
+	gwp_acl_destroy(a);
+	free(text);
+}
+
+static void up_host_refused(const char *host)
+{
+	char *text = up_host_text(host), *msg;
+
+	assert(asprintf(&msg, "line 2: upstream pool p server 1 (http://%.100s",
+			host) > 0);
+	up_refused(text, -EINVAL, msg);
+	up_refused(text, -EINVAL,
+		   "): the host is not a valid name or address");
+	free(msg);
+	free(text);
+}
+
+/*
+ * A pool server's host is a name or address gwp_parse_upstream() takes: DNS
+ * labels of 1 to 63 characters with no '-' at either end, 253 characters at
+ * most, or an IPv4 address inet_aton() reads. Each refused one is reported
+ * with its line and the URL without its password, as when the server is made.
+ */
+static noinline void test_upstream_url_host(void)
+{
+	char host[300];
+
+	up_host_ok("proxy.example");
+	up_host_ok("proxy.example.");
+	up_host_ok("a-b.c_d.E9");
+	up_host_ok("127.1");
+	up_host_ok("10.0.0.1");
+	up_host_ok("[::1]");
+	up_host_ok(up_labels(host, 1, 63, ".example"));
+	up_host_ok(up_labels(host, 4, 62, ".a"));
+	assert(strlen(host) == 253);
+	up_host_ok(up_labels(host, 4, 62, ".a."));
+
+	up_host_refused(up_labels(host, 1, 64, ".example"));
+	up_host_refused(up_labels(host, 2, 64, ""));
+	up_host_refused(up_labels(host, 4, 62, ".ab"));
+	up_host_refused(up_labels(host, 4, 62, ".ab."));
+	up_host_refused(up_labels(host, 4, 63, ".a"));
+	up_host_refused("-");
+	up_host_refused("-a.example");
+	up_host_refused("a-.example");
+	up_host_refused("a.-b");
+	up_host_refused("a.b-");
+	up_host_refused(".");
+	up_host_refused(".a");
+	up_host_refused("a..b");
+	up_host_refused("999.999.1.1");
+	up_host_refused("1.2.3.4.5");
+}
+
 #ifdef CONFIG_PCRE
 /* Linked with --wrap, so a test can fail the context's allocation. */
 void *__real_pcre2_match_context_create_8(void *gcontext);
@@ -4573,7 +4533,7 @@ static noinline void test_regexp_ctx_oom_recovers(void)
 		"-A OUTPUT -m domain --domain-regexp ^blocked$ -j REJECT\n"
 		"-P OUTPUT ACCEPT\n";
 	struct gwp_acl *a = NULL;
-	struct gwp_sockaddr s = sa4("8.8.8.8", 80);
+	struct gwp_sockaddr s = gwp_test_addr("8.8.8.8", 80);
 
 	g_fail_regex_mctx = true;
 	assert(gwp_acl_parse_str(&a, rules));
@@ -4614,6 +4574,8 @@ static void run_tests(void)
 	test_include_optional();
 	test_include_dirs();
 	test_upstream_errors();
+	test_upstream_url_limits();
+	test_upstream_url_host();
 	test_upstream_server_opts();
 	test_upstream_methods();
 	test_upstream_pool_https();

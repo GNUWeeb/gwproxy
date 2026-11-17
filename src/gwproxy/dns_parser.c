@@ -6,6 +6,19 @@
 #include <stdbool.h>
 #include <gwproxy/dns_parser.h>
 #include <gwproxy/net.h>
+#include <gwproxy/ascii.h>
+
+/*
+ * A big-endian 16-bit field of a DNS message. The fields sit at any byte
+ * offset, so this loads through memcpy() rather than a uint16_t pointer.
+ */
+static inline uint16_t dns_get16(const uint8_t *p)
+{
+	uint16_t v;
+
+	memcpy(&v, p, sizeof(v));
+	return ntohs(v);
+}
 
 static ssize_t construct_qname(uint8_t *dst, size_t dst_len, const char *qname)
 {
@@ -108,21 +121,6 @@ static int calculate_question_len(const uint8_t *in, size_t in_len)
 	return  tot_len;
 }
 
-static void put_addr(struct gwp_sockaddr *sa, int family, const uint8_t *rdata,
-		     uint16_t port)
-{
-	memset(sa, 0, sizeof(*sa));
-	if (family == AF_INET6) {
-		sa->i6.sin6_family = AF_INET6;
-		sa->i6.sin6_port = htons(port);
-		memcpy(&sa->i6.sin6_addr, rdata, 16);
-	} else {
-		sa->i4.sin_family = AF_INET;
-		sa->i4.sin_port = htons(port);
-		memcpy(&sa->i4.sin_addr, rdata, 4);
-	}
-}
-
 int gwdns_parse_query(uint16_t txid, uint16_t port, const uint8_t *in,
 		      size_t in_len, struct gwp_sockaddr *addrs, uint8_t cap,
 		      uint8_t *nr_addrs)
@@ -186,13 +184,12 @@ int gwdns_parse_query(uint16_t txid, uint16_t port, const uint8_t *in,
 		return -EAGAIN;
 
 	for (i = 0; i < ancount; i++) {
-		uint16_t w, type, rdlength;
+		uint16_t type, rdlength;
 
 		if (idx + 2 > in_len)
 			return -EAGAIN;
 
-		memcpy(&w, &in[idx], 2);
-		if (DNS_IS_COMPRESSED(ntohs(w))) {
+		if (DNS_IS_COMPRESSED(dns_get16(&in[idx]))) {
 			idx += 2; // NAME
 		} else {
 			/*
@@ -215,10 +212,8 @@ int gwdns_parse_query(uint16_t txid, uint16_t port, const uint8_t *in,
 		if (idx > in_len || in_len - idx < 10)
 			return -EAGAIN;
 
-		memcpy(&type, &in[idx], 2);
-		type = ntohs(type);
-		memcpy(&rdlength, &in[idx + 8], 2);
-		rdlength = ntohs(rdlength);
+		type = dns_get16(&in[idx]);
+		rdlength = dns_get16(&in[idx + 8]);
 		idx += 10;
 
 		/*
@@ -233,13 +228,15 @@ int gwdns_parse_query(uint16_t txid, uint16_t port, const uint8_t *in,
 			if (rdlength != 4)
 				return -EINVAL;
 			if (n < cap)
-				put_addr(&addrs[n++], AF_INET, &in[idx], port);
+				gwp_sockaddr_set(&addrs[n++], AF_INET,
+						 &in[idx], htons(port));
 			break;
 		case TYPE_AAAA:
 			if (rdlength != 16)
 				return -EINVAL;
 			if (n < cap)
-				put_addr(&addrs[n++], AF_INET6, &in[idx], port);
+				gwp_sockaddr_set(&addrs[n++], AF_INET6,
+						 &in[idx], htons(port));
 			break;
 		case TYPE_CNAME:
 			break;
@@ -369,23 +366,16 @@ ssize_t gwdns_build_query(uint16_t txid, const char *name, int family, uint8_t *
 	return construct_question(&q);
 }
 
-static uint8_t ascii_lower(uint8_t c)
-{
-	return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
-}
-
 int gwdns_check_question(const uint8_t *query, size_t query_len,
 			 const uint8_t *in, size_t in_len)
 {
 	size_t i, end, hdr = sizeof(gwdns_header_pkt);
-	uint16_t qdcount;
 	int qlen;
 
 	if (query_len <= hdr || in_len <= hdr)
 		return -EINVAL;
 
-	memcpy(&qdcount, &in[4], sizeof(qdcount));
-	if (ntohs(qdcount) != 1)
+	if (dns_get16(&in[4]) != 1)
 		return -EINVAL;
 
 	/* Our own query: a literal name, then QTYPE and QCLASS. */
@@ -403,7 +393,7 @@ int gwdns_check_question(const uint8_t *query, size_t query_len,
 			return -EINVAL;
 		/* Names compare without regard to case (RFC 4343). */
 		for (i++; i < lend; i++) {
-			if (ascii_lower(in[i]) != ascii_lower(query[i]))
+			if (gwp_ascii_lower(in[i]) != gwp_ascii_lower(query[i]))
 				return -EINVAL;
 		}
 	}
@@ -413,12 +403,31 @@ int gwdns_check_question(const uint8_t *query, size_t query_len,
 
 #ifdef RUNTEST
 
-static void test_parse_ipv4(void)
+/*
+ * Parse a reply to one name with port 80 and room for 8 addresses, and check
+ * that it gives @want_nr addresses, all of @family.
+ */
+static void check_parse(const uint8_t *pkt, size_t len, uint8_t want_nr,
+			int family, const char *tag)
 {
 	struct gwp_sockaddr addrs[8];
 	uint8_t nr, i;
 	uint16_t txid;
 
+	memcpy(&txid, pkt, sizeof(txid));
+	assert(!gwdns_parse_query(txid, 80, pkt, len, addrs, 8, &nr));
+	assert(nr == want_nr);
+	for (i = 0; i < nr; i++) {
+		char buff[FULL_ADDRSTRLEN];
+
+		assert(addrs[i].sa.sa_family == family);
+		convert_ssaddr_to_str(buff, &addrs[i]);
+		printf("%s: %s\n", tag, buff);
+	}
+}
+
+static void test_parse_ipv4(void)
+{
 	uint8_t recv_pkt[] = {
 		0x23, 0xc6, 0x81, 0x80, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00,
 		0x06, 0x67, 0x6f, 0x6f, 0x67, 0x6c, 0x65, 0x03, 0x63, 0x6f, 0x6d, 0x00,
@@ -433,24 +442,11 @@ static void test_parse_ipv4(void)
 		0x4a, 0x7d, 0x18, 0x71
 	};
 
-	memcpy(&txid, recv_pkt, 2);
-	assert(!gwdns_parse_query(txid, 80, recv_pkt, sizeof(recv_pkt), addrs, 8, &nr));
-	assert(nr == 6);
-	for (i = 0; i < nr; i++) {
-		char buff[FULL_ADDRSTRLEN];
-
-		assert(addrs[i].sa.sa_family == AF_INET);
-		convert_ssaddr_to_str(buff, &addrs[i]);
-		printf("IPv4: %s\n", buff);
-	}
+	check_parse(recv_pkt, sizeof(recv_pkt), 6, AF_INET, "IPv4");
 }
 
 static void test_parse_ipv6(void)
 {
-	struct gwp_sockaddr addrs[8];
-	uint8_t nr, i;
-	uint16_t txid;
-
 	uint8_t recv_pkt[] = {
 		0x45, 0x67,
 		0x81, 0x80,
@@ -492,20 +488,11 @@ static void test_parse_ipv6(void)
 		0x24, 0x04, 0x68, 0x00, 0x40, 0x03, 0x0c, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x71
 	};
 
-	memcpy(&txid, recv_pkt, sizeof(txid));
-
-	assert(!gwdns_parse_query(txid, 80, recv_pkt, sizeof(recv_pkt), addrs, 8, &nr));
-	assert(nr == 4);
-	for (i = 0; i < nr; i++) {
-		char buff[FULL_ADDRSTRLEN];
-
-		assert(addrs[i].sa.sa_family == AF_INET6);
-		convert_ssaddr_to_str(buff, &addrs[i]);
-		printf("IPv6: %s\n", buff);
-	}
+	check_parse(recv_pkt, sizeof(recv_pkt), 4, AF_INET6, "IPv6");
 }
 
-static void test_build_ipv4(void)
+/* Build a query for "google.com" and check its header and QTYPE. */
+static void check_build(int family, uint16_t qtype)
 {
 	uint8_t buff[UDP_MSG_LIMIT];
 	gwdns_header_pkt *hdr;
@@ -513,7 +500,7 @@ static void test_build_ipv4(void)
 	ssize_t r;
 
 	c = 0xFFFF;
-	r = gwdns_build_query(c, "google.com", AF_INET, buff, sizeof(buff));
+	r = gwdns_build_query(c, "google.com", family, buff, sizeof(buff));
 	assert(r > 0);
 
 	hdr = (void *)buff;
@@ -521,27 +508,7 @@ static void test_build_ipv4(void)
 	assert(!hdr->nscount);
 	assert(!DNS_QR(hdr->flags));
 	assert(DNS_OPCODE(hdr->flags) == OPCODE_QUERY);
-	c = htons(TYPE_A);
-	assert(!memcmp(buff + 12 + 12, &c, 2));
-}
-
-static void test_build_ipv6(void)
-{
-	uint8_t buff[UDP_MSG_LIMIT];
-	gwdns_header_pkt *hdr;
-	uint16_t c;
-	ssize_t r;
-
-	c = 0xFFFF;
-	r = gwdns_build_query(c, "google.com", AF_INET6, buff, sizeof(buff));
-	assert(r > 0);
-
-	hdr = (void *)buff;
-	assert(ntohs(hdr->qdcount) == 1);
-	assert(!hdr->nscount);
-	assert(!DNS_QR(hdr->flags));
-	assert(DNS_OPCODE(hdr->flags) == OPCODE_QUERY);
-	c = htons(TYPE_AAAA);
+	c = htons(qtype);
 	assert(!memcmp(buff + 12 + 12, &c, 2));
 }
 
@@ -742,9 +709,9 @@ static void run_all_tests(void)
 	 * response.
 	 */
 	fprintf(stderr, "test constructing DNS standard query packet for TYPE_A!\n");
-	test_build_ipv4();
+	check_build(AF_INET, TYPE_A);
 	fprintf(stderr, "test constructing DNS standard query packet for TYPE_AAAA!\n");
-	test_build_ipv6();
+	check_build(AF_INET6, TYPE_AAAA);
 	fprintf(stderr, "test parsing DNS standard query packet for TYPE_A!\n");
 	test_parse_ipv4();
 	fprintf(stderr, "test parsing DNS standard query packet for TYPE_AAAA!\n");

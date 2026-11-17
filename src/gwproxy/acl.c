@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #endif
 #include <gwproxy/acl.h>
+#include <gwproxy/ascii.h>
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,16 +18,18 @@
 #include <stdatomic.h>
 #include <sched.h>
 #include <time.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <fnmatch.h>
+#include <gwproxy/rand.h>
+#include <gwproxy/upstream.h>
 
 #ifdef CONFIG_PCRE
 #include <pcre2.h>
 #endif
+#include <gwproxy/common.h>
 
 enum gwp_acl_action {
 	GWP_ACL_ACT_ACCEPT	= 0,
@@ -80,8 +83,6 @@ struct gwp_acl_dnat {
 /* Limits of the upstream pools of one rule set. */
 #define ACL_POOL_NAME_MAX	64
 #define ACL_MAX_POOLS		1024
-/* What gwp_parse_upstream() takes after the scheme, NUL included. */
-#define ACL_URL_REST_MAX	512
 
 /*
  * An "upstream NAME { ... }" block. Built while its file is parsed, then
@@ -130,6 +131,14 @@ struct gwp_acl_up {
 	struct gwp_acl_pool	*pool;
 };
 
+/* A -m domain or -m user value: an exact .str, or a compiled .re (PCRE). */
+union acl_name {
+	char		*str;
+#ifdef CONFIG_PCRE
+	pcre2_code	*re;
+#endif
+};
+
 /*
  * The rules of a chain are kept in one array, in file order.
  *
@@ -147,19 +156,9 @@ struct gwp_acl_up {
  */
 struct gwp_acl_rule {
 	/* -m domain: exact .str, or compiled .re when @domain_is_re (PCRE). */
-	union {
-		char		*str;
-#ifdef CONFIG_PCRE
-		pcre2_code	*re;
-#endif
-	} domain;
+	union acl_name		domain;
 	/* -m user: exact .str, or compiled .re when @user_is_re (PCRE). */
-	union {
-		char		*str;
-#ifdef CONFIG_PCRE
-		pcre2_code	*re;
-#endif
-	} user;
+	union acl_name		user;
 	struct gwp_acl_ports	sports, dports;
 	struct gwp_acl_cidr	src, dst;
 	/*
@@ -607,24 +606,6 @@ static void regex_err_clear(void)
  * ------------------------------------------------------------------------
  */
 
-/* Canonicalise a sockaddr to (is_v4, pointer to its 4- or 16-byte IP). */
-static void canon_ip(const struct gwp_sockaddr *a, bool *is_v4,
-		     const uint8_t **ip)
-{
-	if (a->sa.sa_family == AF_INET) {
-		*is_v4 = true;
-		*ip = (const uint8_t *)&a->i4.sin_addr;
-		return;
-	}
-	if (IN6_IS_ADDR_V4MAPPED(&a->i6.sin6_addr)) {
-		*is_v4 = true;
-		*ip = &a->i6.sin6_addr.s6_addr[12];
-		return;
-	}
-	*is_v4 = false;
-	*ip = a->i6.sin6_addr.s6_addr;
-}
-
 /* Does @ip match the first @bits bits of network prefix @net? */
 static bool prefix_match(const uint8_t *ip, const uint8_t *net, uint8_t bits)
 {
@@ -652,47 +633,15 @@ static void mask_addr(uint8_t *addr, uint8_t bits, size_t len)
 		addr[i] = 0;
 }
 
-/*
- * Parse all of @s as an unsigned number of at most @max into @out; -1 if it is
- * not one. It is decimal digits, or with @hex also "0x" (or "0X") and
- * hexadecimal digits; nothing else. strtoul() is not used: it also takes
- * leading blanks and a sign, and negates a "-" value in unsigned arithmetic, so
- * "-18446744073709551535" would wrap around to 81, and " 80" and "+80" would
- * pass for 80; with base 0 it reads "010" as octal 8, and a newer C library
- * "0b10" as binary 2. Where @hex allows a prefix, a decimal number may not
- * start with 0, so "010", which meant 8 before, is refused rather than quietly
- * read as 10; without @hex it is plain decimal and "010" is 10, as it always
- * was.
- */
+/* gwp_parse_unum() into the unsigned long the rule fields take. */
 static int parse_num(const char *s, bool hex, unsigned long max,
 		     unsigned long *out)
 {
-	unsigned long v = 0, d, base = 10;
+	unsigned long long v;
 
-	if (*s < '0' || *s > '9')
+	if (gwp_parse_unum(s, hex, max, &v))
 		return -1;
-	if (hex && s[0] == '0' && s[1]) {
-		if (s[1] != 'x' && s[1] != 'X')
-			return -1;
-		base = 16;
-		s += 2;
-		if (!*s)
-			return -1;
-	}
-	for (; *s; s++) {
-		if (*s >= '0' && *s <= '9')
-			d = (unsigned long)(*s - '0');
-		else if (base == 16 && *s >= 'a' && *s <= 'f')
-			d = (unsigned long)(*s - 'a' + 10);
-		else if (base == 16 && *s >= 'A' && *s <= 'F')
-			d = (unsigned long)(*s - 'A' + 10);
-		else
-			return -1;
-		if (d > max || v > (max - d) / base)
-			return -1;
-		v = v * base + d;
-	}
-	*out = v;
+	*out = (unsigned long)v;
 	return 0;
 }
 
@@ -756,7 +705,7 @@ static bool cidr_match(const struct gwp_acl_cidr *c,
 	const uint8_t *ip;
 	bool is_v4;
 
-	canon_ip(addr, &is_v4, &ip);
+	gwp_sockaddr_canon_ip(addr, &is_v4, &ip);
 	if (is_v4 != c->is_v4)
 		return false;
 	return prefix_match(ip, c->addr, c->bits);
@@ -768,6 +717,7 @@ static int parse_ports(const char *s, struct gwp_acl_ports *p)
 	char buf[256];
 	char *save = NULL, *tok;
 	size_t cap = 0;
+	int err = -EINVAL;
 
 	if (strlen(s) >= sizeof(buf))
 		return -EINVAL;
@@ -785,22 +735,17 @@ static int parse_ports(const char *s, struct gwp_acl_ports *p)
 			*dash = '\0';
 
 		if (parse_num(tok, false, 65535, &lo))
-			goto einval;
+			goto fail;
 		if (dash) {
 			if (parse_num(dash + 1, false, 65535, &hi) || hi < lo)
-				goto einval;
+				goto fail;
 		} else {
 			hi = lo;
 		}
 
-		if (p->nr == cap) {
-			struct gwp_acl_prange *nv;
-
-			cap = cap ? cap * 2 : 4;
-			nv = realloc(p->v, cap * sizeof(*nv));
-			if (!nv)
-				goto enomem;
-			p->v = nv;
+		if (GWP_GROW_ARRAY(p->v, p->nr, cap, 4) < 0) {
+			err = -ENOMEM;
+			goto fail;
 		}
 		p->v[p->nr].lo = (uint16_t)lo;
 		p->v[p->nr].hi = (uint16_t)hi;
@@ -808,19 +753,14 @@ static int parse_ports(const char *s, struct gwp_acl_ports *p)
 	}
 
 	if (!p->nr)
-		goto einval;
+		goto fail;
 	return 0;
 
-einval:
+fail:
 	free(p->v);
 	p->v = NULL;
 	p->nr = 0;
-	return -EINVAL;
-enomem:
-	free(p->v);
-	p->v = NULL;
-	p->nr = 0;
-	return -ENOMEM;
+	return err;
 }
 
 static bool ports_match(const struct gwp_acl_ports *p, uint16_t port)
@@ -906,22 +846,42 @@ static int parse_dnat(const char *s, struct gwp_acl_dnat *d)
  * ------------------------------------------------------------------------
  */
 
+/*
+ * Compile the regexp @v into @n. Returns 0, -EINVAL for a bad pattern, or
+ * -ENOSYS on a build without PCRE.
+ */
+static int acl_name_compile(union acl_name *n, const char *v, bool caseless)
+{
+#ifdef CONFIG_PCRE
+	n->re = regex_compile(v, caseless);
+	return n->re ? 0 : -EINVAL;
+#else
+	(void)n;
+	(void)v;
+	(void)caseless;
+	return -ENOSYS;
+#endif
+}
+
+/* Free the value of @n, a compiled regexp if @is_re. */
+static inline void acl_name_free(union acl_name *n, bool is_re)
+{
+#ifdef CONFIG_PCRE
+	if (is_re) {
+		pcre2_code_free(n->re);
+		return;
+	}
+#else
+	(void)is_re;
+#endif
+	free(n->str);
+}
+
 /* Free what @r points to; @r itself lives in its chain's array. */
 static void free_rule(struct gwp_acl_rule *r)
 {
-#ifdef CONFIG_PCRE
-	if (r->domain_is_re)
-		pcre2_code_free(r->domain.re);
-	else
-		free(r->domain.str);
-	if (r->user_is_re)
-		pcre2_code_free(r->user.re);
-	else
-		free(r->user.str);
-#else
-	free(r->domain.str);
-	free(r->user.str);
-#endif
+	acl_name_free(&r->domain, r->domain_is_re);
+	acl_name_free(&r->user, r->user_is_re);
 	free(r->sports.v);
 	free(r->dports.v);
 	/* The pool belongs to the ruleset; only a name not resolved yet is ours. */
@@ -968,18 +928,8 @@ static void ruleset_free(struct gwp_acl_ruleset *rs)
 /* Append a copy of @r to @c, which then owns what @r points to. */
 static int chain_append(struct acl_chain *c, const struct gwp_acl_rule *r)
 {
-	if (c->nr == c->cap) {
-		struct gwp_acl_rule *nv;
-		uint32_t cap = c->cap ? c->cap * 2 : 16;
-
-		if (cap < c->cap)
-			return -ENOMEM;
-		nv = realloc(c->rules, (size_t)cap * sizeof(*nv));
-		if (!nv)
-			return -ENOMEM;
-		c->rules = nv;
-		c->cap = cap;
-	}
+	if (GWP_GROW_ARRAY(c->rules, c->nr, c->cap, 16) < 0)
+		return -ENOMEM;
 	memcpy(&c->rules[c->nr++], r, sizeof(*r));
 	return 0;
 }
@@ -1000,17 +950,6 @@ static int parse_u32(const char *s, uint32_t *out)
 	if (parse_num(s, true, 0xffffffffUL, &v))
 		return -1;
 	*out = (uint32_t)v;
-	return 0;
-}
-
-/* Parse a decimal port (1..65535, or 0 for "ephemeral") into @out; -1 bad. */
-static int parse_port_num(const char *s, uint16_t *out)
-{
-	unsigned long v;
-
-	if (parse_num(s, false, 65535, &v))
-		return -1;
-	*out = (uint16_t)v;
 	return 0;
 }
 
@@ -1045,7 +984,7 @@ int gwp_acl_parse_bind_source(const char *s, struct gwp_sockaddr *out)
 			return -EINVAL;
 		s = end + 1;
 		if (*s == ':') {
-			if (parse_port_num(s + 1, &port))
+			if (gwp_parse_port(s + 1, &port))
 				return -EINVAL;
 		} else if (*s) {
 			return -EINVAL;
@@ -1070,7 +1009,7 @@ int gwp_acl_parse_bind_source(const char *s, struct gwp_sockaddr *out)
 			return -EINVAL;
 		memcpy(host, s, n);
 		host[n] = '\0';
-		if (parse_port_num(colon + 1, &port))
+		if (gwp_parse_port(colon + 1, &port))
 			return -EINVAL;
 	} else {
 		if (strlen(s) >= sizeof(host))
@@ -1101,17 +1040,34 @@ static int tokenise(char *line, char **tok)
 }
 
 /*
- * Report a problem at the line being parsed: "acl: FILE: line N: ...", or
- * "acl: line N: ..." for text.
+ * Report a problem at line @line of @path: "acl: FILE: line N: ...", or
+ * "acl: line N: ..." for text (@path NULL).
  */
-static void load_vmsg(const struct acl_load *ld, const char *fmt, va_list ap)
+static void acl_vmsg(const char *path, unsigned line, const char *fmt,
+		     va_list ap)
 {
-	if (ld->path)
-		fprintf(stderr, "acl: %s: line %u: ", ld->path, ld->lineno);
+	if (path)
+		fprintf(stderr, "acl: %s: line %u: ", path, line);
 	else
-		fprintf(stderr, "acl: line %u: ", ld->lineno);
+		fprintf(stderr, "acl: line %u: ", line);
 	vfprintf(stderr, fmt, ap);
 	fputc('\n', stderr);
+}
+
+static void __attribute__((__format__(printf, 3, 4)))
+acl_msg(const char *path, unsigned line, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	acl_vmsg(path, line, fmt, ap);
+	va_end(ap);
+}
+
+/* The same at the line being parsed. */
+static void load_vmsg(const struct acl_load *ld, const char *fmt, va_list ap)
+{
+	acl_vmsg(ld->path, ld->lineno, fmt, ap);
 }
 
 static void __attribute__((__format__(printf, 2, 3)))
@@ -1124,9 +1080,9 @@ load_warn(const struct acl_load *ld, const char *fmt, ...)
 	va_end(ap);
 }
 
-/* Report the error that fails this line; returns -EINVAL. */
-static int __attribute__((__format__(printf, 2, 3)))
-load_err(struct acl_load *ld, const char *fmt, ...)
+/* Report the error that fails this line; returns @err. */
+static int __attribute__((__format__(printf, 3, 4)))
+load_fail(struct acl_load *ld, int err, const char *fmt, ...)
 {
 	va_list ap;
 
@@ -1134,8 +1090,14 @@ load_err(struct acl_load *ld, const char *fmt, ...)
 	load_vmsg(ld, fmt, ap);
 	va_end(ap);
 	ld->reported = true;
-	return -EINVAL;
+	return err;
 }
+
+/*
+ * The same, returning -EINVAL. A macro, as a varargs function cannot pass
+ * its arguments on to load_fail(); this keeps the format checked.
+ */
+#define load_err(ld, ...) load_fail(ld, -EINVAL, __VA_ARGS__)
 
 /*
  * ------------------------------------------------------------------------
@@ -1242,28 +1204,22 @@ int gwp_acl_url_redact(const char *url, char *buf, size_t size)
 	return (n < 0 || (size_t)n >= size) ? -ENAMETOOLONG : 0;
 }
 
+static bool host_char(char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
+}
+
 /* A pool name: 1 to 64 of letters, digits, '_', '-' and '.'. */
 static bool pool_name_ok(const char *s)
 {
 	size_t i;
 
 	for (i = 0; s[i]; i++) {
-		char c = s[i];
-
-		if (i == ACL_POOL_NAME_MAX)
-			return false;
-		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		      (c >= '0' && c <= '9') || c == '_' || c == '-' ||
-		      c == '.'))
+		if (i == ACL_POOL_NAME_MAX || !host_char(s[i]))
 			return false;
 	}
 	return i > 0;
-}
-
-static bool host_char(char c)
-{
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-	       (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
 }
 
 /*
@@ -1271,59 +1227,42 @@ static bool host_char(char c)
  *
  *	SCHEME://[user[:pass]@]HOST[:PORT]
  *
- * SCHEME is socks5, socks5h, http or https; HOST a name, an IPv4 address
- * or a bracketed IPv6 one; PORT 1 to 65535. The credentials are split as
+ * SCHEME is socks5, socks5h, http or https; HOST a name or an IPv4 address
+ * that gwp_upstream_name_ok() takes, as gwp_parse_upstream() does, or a
+ * bracketed IPv6 address; PORT 1 to 65535. The credentials are split as
  * gwp_parse_upstream() splits them (at the last '@'), with its limits. This
  * checks the shape only: nothing is resolved, and the URL is kept as
  * written for the full parse when a connection uses it. Sets *@remote_dns
  * and *@creds, or *@why on error (-EINVAL). *@why never quotes the URL,
- * which may hold a password.
+ * which may hold a password. *@bad_host says the error is the host name:
+ * the rest of the URL has its shape then, and may be shown redacted.
  */
 static int check_server_url(const char *url, bool *remote_dns, bool *creds,
-			    const char **why)
+			    const char **why, bool *bad_host)
 {
-	static const struct {
-		const char	*scheme;
-		bool		remote_dns;
-	} schemes[] = {
-		{ "socks5://",	false },
-		{ "socks5h://",	true },
-		{ "http://",	true },
-		{ "https://",	true },
-	};
-	const char *rest = NULL, *host, *at, *p;
-	size_t i;
+	const struct gwp_upstream_scheme *sc;
+	const char *rest, *host, *at, *p;
+	size_t ul, pl;
 
-	for (i = 0; i < sizeof(schemes) / sizeof(schemes[0]); i++) {
-		size_t len = strlen(schemes[i].scheme);
-
-		if (!strncmp(url, schemes[i].scheme, len)) {
-			rest = url + len;
-			*remote_dns = schemes[i].remote_dns;
-			break;
-		}
-	}
-	if (!rest) {
+	*bad_host = false;
+	sc = gwp_upstream_scheme(url, &rest);
+	if (!sc) {
 		*why = "the scheme must be socks5://, socks5h://, http:// or https://";
 		return -EINVAL;
 	}
-	if (strlen(rest) >= ACL_URL_REST_MAX) {
+	*remote_dns = sc->remote_dns;
+	if (strlen(rest) >= GWP_UPSTREAM_REST_MAX) {
 		*why = "the URL is too long";
 		return -EINVAL;
 	}
 
-	at = strrchr(rest, '@');
-	*creds = at != NULL;
-	if (at) {
-		const char *colon = memchr(rest, ':', (size_t)(at - rest));
-		size_t ul = colon ? (size_t)(colon - rest) : (size_t)(at - rest);
-		size_t pl = colon ? (size_t)(at - colon - 1) : 0;
-
+	*creds = gwp_upstream_split_creds(rest, &at, &ul, &pl);
+	if (*creds) {
 		if (!ul) {
 			*why = "the user name is empty";
 			return -EINVAL;
 		}
-		if (ul > 255 || pl > 255) {
+		if (ul > GWP_UPSTREAM_CRED_MAX || pl > GWP_UPSTREAM_CRED_MAX) {
 			*why = "the user name or password is longer than 255 bytes";
 			return -EINVAL;
 		}
@@ -1351,21 +1290,40 @@ static int check_server_url(const char *url, bool *remote_dns, bool *creds,
 		}
 		p++;
 	} else {
+		char name[256];
+		struct in_addr a4;
+		bool is_v4, ok;
+		size_t n;
+
 		for (p = host; host_char(*p); p++)
 			;
-		if (p == host) {
+		n = (size_t)(p - host);
+		if (!n) {
 			*why = "the host is empty or malformed";
+			return -EINVAL;
+		}
+		/*
+		 * Only a name gwp_parse_upstream() takes, so that a load that
+		 * makes no server objects (gwp_acl_create()) refuses the same
+		 * servers as one that does.
+		 */
+		ok = n < sizeof(name);
+		if (ok) {
+			memcpy(name, host, n);
+			name[n] = '\0';
+			ok = gwp_upstream_name_ok(name, &a4, &is_v4);
+		}
+		if (!ok) {
+			*why = "the host is not a valid name or address";
+			*bad_host = true;
 			return -EINVAL;
 		}
 	}
 
 	if (*p == ':') {
-		unsigned long port = 0;
-		const char *d;
+		uint16_t port;
 
-		for (d = p + 1; *d >= '0' && *d <= '9' && port <= 65535; d++)
-			port = port * 10 + (unsigned long)(*d - '0');
-		if (d == p + 1 || *d || !port || port > 65535) {
+		if (gwp_parse_port(p + 1, &port) || !port) {
 			*why = "the port must be a number from 1 to 65535";
 			return -EINVAL;
 		}
@@ -1429,7 +1387,7 @@ static int pool_add_server(struct acl_load *ld, const char *url,
 {
 	struct gwp_acl_pool *p = ld->pool;
 	uint32_t idx = p->nr_servers + 1;
-	bool remote_dns, creds;
+	bool remote_dns, creds, bad_host;
 	struct gwp_up_opts *ov;
 	const char *why;
 	char shown[160];
@@ -1438,9 +1396,15 @@ static int pool_add_server(struct acl_load *ld, const char *url,
 	if (p->nr_servers == GWP_ACL_POOL_MAX_SERVERS)
 		return load_err(ld, "upstream pool %s has more than %u servers",
 				p->name, GWP_ACL_POOL_MAX_SERVERS);
-	if (check_server_url(url, &remote_dns, &creds, &why))
-		return load_err(ld, "upstream pool %s server %u: %s", p->name,
-				idx, why);
+	if (check_server_url(url, &remote_dns, &creds, &why, &bad_host)) {
+		if (!bad_host)
+			return load_err(ld, "upstream pool %s server %u: %s",
+					p->name, idx, why);
+		/* Worded as when the server's make() refuses it. */
+		gwp_acl_url_redact(url, shown, sizeof(shown));
+		return load_err(ld, "upstream pool %s server %u (%s): %s",
+				p->name, idx, shown, why);
+	}
 	gwp_acl_url_redact(url, shown, sizeof(shown));
 	if (p->nr_servers && remote_dns != p->remote_dns)
 		return load_err(ld, "upstream pool %s server %u (%s): resolves names %s, the servers before it %s; a pool cannot mix the two",
@@ -1523,9 +1487,9 @@ static int pool_add_server(struct acl_load *ld, const char *url,
 }
 
 /*
- * The arguments of a directive in a pool block, which ends in ';': the ';'
- * may stand alone as the last word or end it. Strips it and returns the
- * number of words left, or -1 when it is missing.
+ * The arguments of a directive that ends in ';' (in a pool block, or an
+ * include line): the ';' may stand alone as the last word or end it.
+ * Strips it and returns the number of words left, or -1 when it is missing.
  */
 static int directive_words(char **tok, int n)
 {
@@ -1618,7 +1582,7 @@ static bool srv_opt_time(const char *s, uint64_t *ms)
 
 	if (!srv_opt_number(s, len, &v))
 		return false;
-	for (i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
+	for (i = 0; i < ARRAY_SIZE(units); i++) {
 		if (!strcmp(s + len, units[i].unit)) {
 			*ms = v * units[i].ms;
 			return true;
@@ -1646,14 +1610,14 @@ static int parse_server_opts(struct acl_load *ld, char **tok, int n,
 	int i;
 
 	for (i = 0; i < n; i++) {
-		for (k = 0; k < sizeof(srv_opts) / sizeof(srv_opts[0]); k++) {
+		for (k = 0; k < ARRAY_SIZE(srv_opts); k++) {
 			len = strlen(srv_opts[k].name);
 			if (srv_opts[k].kind == SRV_OPT_FLAG ?
 			    !strcmp(tok[i], srv_opts[k].name) :
 			    !strncmp(tok[i], srv_opts[k].name, len))
 				break;
 		}
-		if (k == sizeof(srv_opts) / sizeof(srv_opts[0]))
+		if (k == ARRAY_SIZE(srv_opts))
 			return load_err(ld, "upstream pool %s server %u: word %d after the URL is not an option (expected " SRV_OPTS_LIST ")",
 					p->name, idx, i + 1);
 		so = &srv_opts[k];
@@ -1820,13 +1784,9 @@ static int resolve_pools(struct acl_load *ld)
 			p = bsearch(r->act.up.name, rs->pools, rs->nr_pools,
 				    sizeof(*rs->pools), pool_key_cmp);
 		if (!p) {
-			if (ld->refs[i].path)
-				fprintf(stderr, "acl: %s: line %u: upstream pool %s is not defined\n",
-					ld->refs[i].path, ld->refs[i].line,
-					r->act.up.name);
-			else
-				fprintf(stderr, "acl: line %u: upstream pool %s is not defined\n",
-					ld->refs[i].line, r->act.up.name);
+			acl_msg(ld->refs[i].path, ld->refs[i].line,
+				"upstream pool %s is not defined",
+				r->act.up.name);
 			return -EINVAL;
 		}
 		free(r->act.up.name);
@@ -1907,7 +1867,7 @@ static int parse_rule(struct acl_load *ld, char **tok, int n)
 	char *up_name = NULL;		/* -j UPSTREAM --to NAME */
 	const char *v;
 	size_t l;
-	int i, ret = -EINVAL;
+	int i, e, ret = -EINVAL;
 
 	if (n < 2)
 		return -EINVAL;
@@ -1986,18 +1946,15 @@ static int parse_rule(struct acl_load *ld, char **tok, int n)
 			if (chain != GWP_ACL_OUTPUT || !m_domain || !v ||
 			    r->has_domain || r->has_dst)
 				goto out;
-#ifdef CONFIG_PCRE
-			r->domain.re = regex_compile(v, /*caseless=*/true);
-			if (!r->domain.re)
+			/* -ENOSYS without a --use-pcre build. */
+			e = acl_name_compile(&r->domain, v, /*caseless=*/true);
+			if (e) {
+				ret = e;
 				goto out;
+			}
 			r->domain_is_re = true;
 			r->has_domain = true;
 			r->neg_domain = neg;
-#else
-			/* --domain-regexp requires a --use-pcre build. */
-			ret = -ENOSYS;
-			goto out;
-#endif
 		} else if (!strcmp(o, "--user")) {
 			v = next_val(tok, n, &i);
 			if (chain != GWP_ACL_OUTPUT || !m_user || !v ||
@@ -2015,19 +1972,15 @@ static int parse_rule(struct acl_load *ld, char **tok, int n)
 			if (chain != GWP_ACL_OUTPUT || !m_user || !v ||
 			    r->has_user)
 				goto out;
-#ifdef CONFIG_PCRE
 			/* Usernames are case-sensitive, unlike hostnames. */
-			r->user.re = regex_compile(v, /*caseless=*/false);
-			if (!r->user.re)
+			e = acl_name_compile(&r->user, v, /*caseless=*/false);
+			if (e) {
+				ret = e;
 				goto out;
+			}
 			r->user_is_re = true;
 			r->has_user = true;
 			r->neg_user = neg;
-#else
-			/* --user-regexp requires a --use-pcre build. */
-			ret = -ENOSYS;
-			goto out;
-#endif
 		} else if (!strcmp(o, "--mode")) {
 			v = next_val(tok, n, &i);
 			/*
@@ -2657,9 +2610,7 @@ static int note_missing(struct acl_load *ld, const char *path,
 /* Fail the include line over @path, which the pattern walk met. */
 static int glob_fail(struct acl_load *ld, const char *path, int err)
 {
-	load_warn(ld, "%s: %s", path, strerror(-err));
-	ld->reported = true;
-	return err;
+	return load_fail(ld, err, "%s: %s", path, strerror(-err));
 }
 
 /*
@@ -2675,12 +2626,10 @@ static int glob_read_dir(struct acl_load *ld, const char *dir, const char *pat,
 	DIR *d;
 	int fd, r = 0;
 
-	if (++ld->nr_glob_dirs > ACL_MAX_GLOB_DIRS) {
-		load_warn(ld, "the include patterns read more than %d directories",
-			  ACL_MAX_GLOB_DIRS);
-		ld->reported = true;
-		return -E2BIG;
-	}
+	if (++ld->nr_glob_dirs > ACL_MAX_GLOB_DIRS)
+		return load_fail(ld, -E2BIG,
+				 "the include patterns read more than %d directories",
+				 ACL_MAX_GLOB_DIRS);
 
 	fd = open(open_path, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) {
@@ -2746,10 +2695,9 @@ static int glob_read_dir(struct acl_load *ld, const char *dir, const char *pat,
 		if (r)
 			break;
 		if (last && out->nr > ACL_MAX_FILES) {
-			load_warn(ld, "the include pattern matches more than %d files",
-				  ACL_MAX_FILES);
-			ld->reported = true;
-			r = -E2BIG;
+			r = load_fail(ld, -E2BIG,
+				      "the include pattern matches more than %d files",
+				      ACL_MAX_FILES);
 			break;
 		}
 	}
@@ -2920,18 +2868,12 @@ static int parse_include(struct acl_load *ld, char **tok, int n,
 	struct inc_list res = { 0 };
 	char *inc, *pat, *path;
 	const char *why;
-	size_t len, i;
+	size_t i;
 	int r;
 
-	if (n == 3 && !strcmp(tok[2], ";")) {
-		inc = tok[1];
-	} else if (n == 2 && (len = strlen(tok[1])) > 1 &&
-		   tok[1][len - 1] == ';') {
-		tok[1][len - 1] = '\0';
-		inc = tok[1];
-	} else {
+	if (directive_words(tok, n) != 2)
 		return -EINVAL;
-	}
+	inc = tok[1];
 	if (strchr(inc, ';'))
 		return -EINVAL;
 
@@ -2969,9 +2911,8 @@ static int parse_include(struct acl_load *ld, char **tok, int n,
 				  tok[0], inc);
 			return 0;
 		}
-		load_warn(ld, "%s %s: no file matches", tok[0], inc);
-		ld->reported = true;
-		return -ENOENT;
+		return load_fail(ld, -ENOENT, "%s %s: no file matches",
+				 tok[0], inc);
 	}
 	for (i = 0; i < res.nr && !r; i++)
 		r = load_file(ld, res.v[i], optional);
@@ -3036,21 +2977,16 @@ static int parse_line(struct acl_load *ld, char *line)
  * and the index needs the compare and the hash to fold exactly the same
  * bytes, so neither may depend on it.
  */
-static unsigned char ascii_lower(unsigned char c)
-{
-	return (c >= 'A' && c <= 'Z') ? (unsigned char)(c | 0x20) : c;
-}
-
 static int ascii_casecmp(const char *a, const char *b)
 {
 	const unsigned char *x = (const unsigned char *)a;
 	const unsigned char *y = (const unsigned char *)b;
 
-	while (*x && ascii_lower(*x) == ascii_lower(*y)) {
+	while (*x && gwp_ascii_lower(*x) == gwp_ascii_lower(*y)) {
 		x++;
 		y++;
 	}
-	return ascii_lower(*x) - ascii_lower(*y);
+	return gwp_ascii_lower(*x) - gwp_ascii_lower(*y);
 }
 
 static uint64_t mix64(uint64_t x)
@@ -3069,7 +3005,7 @@ static uint64_t dom_hash(uint64_t seed, const char *s)
 	uint64_t h = seed ^ 0xcbf29ce484222325ULL;
 
 	for (; *p; p++) {
-		h ^= ascii_lower(*p);
+		h ^= gwp_ascii_lower(*p);
 		h *= 0x100000001b3ULL;
 	}
 	return mix64(h);
@@ -3122,6 +3058,27 @@ static int cidr_tab_init(struct acl_cidr_tab *t, uint32_t nr)
 	return 0;
 }
 
+/*
+ * The slot of @t that holds the prefix @key/@bits, or else the free slot
+ * where it would go. Adding and finding share this probe, so that they
+ * cannot disagree on where a prefix lives.
+ */
+static inline uint32_t cidr_tab_slot(const struct acl_cidr_tab *t,
+				     uint64_t seed, const uint8_t key[16],
+				     uint8_t bits, bool is_v4)
+{
+	uint32_t i = (uint32_t)cidr_hash(seed, key, bits, is_v4) & t->mask;
+
+	for (; t->v[i].pos != ACL_NO_POS; i = (i + 1) & t->mask) {
+		const struct acl_cidr_ent *e = &t->v[i];
+
+		if (e->bits == bits && e->is_v4 == is_v4 &&
+		    !memcmp(e->addr, key, 16))
+			break;
+	}
+	return i;
+}
+
 static void cidr_tab_add(struct acl_cidr_tab *t, uint64_t seed,
 			 const struct gwp_acl_cidr *c, uint32_t pos)
 {
@@ -3137,15 +3094,10 @@ static void cidr_tab_add(struct acl_cidr_tab *t, uint64_t seed,
 		lens[(*nr_len)++] = c->bits;
 
 	/* c->addr is already masked by parse_cidr(). */
-	i = (uint32_t)cidr_hash(seed, c->addr, c->bits, c->is_v4) & t->mask;
-	for (; t->v[i].pos != ACL_NO_POS; i = (i + 1) & t->mask) {
-		struct acl_cidr_ent *e = &t->v[i];
-
-		/* An earlier rule with the same prefix shadows this one. */
-		if (e->bits == c->bits && e->is_v4 == c->is_v4 &&
-		    !memcmp(e->addr, c->addr, 16))
-			return;
-	}
+	i = cidr_tab_slot(t, seed, c->addr, c->bits, c->is_v4);
+	/* An earlier rule with the same prefix shadows this one. */
+	if (t->v[i].pos != ACL_NO_POS)
+		return;
 	memcpy(t->v[i].addr, c->addr, 16);
 	t->v[i].bits = c->bits;
 	t->v[i].is_v4 = c->is_v4;
@@ -3161,25 +3113,18 @@ static uint32_t cidr_tab_find(const struct acl_cidr_tab *t, uint64_t seed,
 	uint8_t k, nr_len;
 	bool is_v4;
 
-	canon_ip(a, &is_v4, &ip);
+	gwp_sockaddr_canon_ip(a, &is_v4, &ip);
 	lens = is_v4 ? t->len4 : t->len6;
 	nr_len = is_v4 ? t->nr_len4 : t->nr_len6;
 	for (k = 0; k < nr_len; k++) {
 		uint8_t key[16];
-		uint32_t i;
+		uint32_t pos;
 
 		cidr_key(key, ip, is_v4, lens[k]);
-		i = (uint32_t)cidr_hash(seed, key, lens[k], is_v4) & t->mask;
-		for (; t->v[i].pos != ACL_NO_POS; i = (i + 1) & t->mask) {
-			const struct acl_cidr_ent *e = &t->v[i];
-
-			if (e->bits == lens[k] && e->is_v4 == is_v4 &&
-			    !memcmp(e->addr, key, 16)) {
-				if (e->pos < best)
-					best = e->pos;
-				break;
-			}
-		}
+		/* A free slot holds ACL_NO_POS, which never lowers @best. */
+		pos = t->v[cidr_tab_slot(t, seed, key, lens[k], is_v4)].pos;
+		if (pos < best)
+			best = pos;
 	}
 	return best;
 }
@@ -3200,17 +3145,28 @@ static int dom_tab_init(struct acl_dom_tab *t, uint32_t nr)
 	return 0;
 }
 
+/* The same as cidr_tab_slot() for the domain @str of hash @h. */
+static inline uint32_t dom_tab_slot(const struct acl_dom_tab *t, uint64_t h,
+				    const char *str)
+{
+	uint32_t i = (uint32_t)h & t->mask;
+
+	for (; t->v[i].pos != ACL_NO_POS; i = (i + 1) & t->mask) {
+		if (t->v[i].hash == h && !ascii_casecmp(t->v[i].str, str))
+			break;
+	}
+	return i;
+}
+
 static void dom_tab_add(struct acl_dom_tab *t, uint64_t seed, const char *str,
 			uint32_t pos)
 {
 	uint64_t h = dom_hash(seed, str);
-	uint32_t i = (uint32_t)h & t->mask;
+	uint32_t i = dom_tab_slot(t, h, str);
 
-	for (; t->v[i].pos != ACL_NO_POS; i = (i + 1) & t->mask) {
-		/* An earlier rule with the same domain shadows this one. */
-		if (t->v[i].hash == h && !ascii_casecmp(t->v[i].str, str))
-			return;
-	}
+	/* An earlier rule with the same domain shadows this one. */
+	if (t->v[i].pos != ACL_NO_POS)
+		return;
 	t->v[i].str = str;
 	t->v[i].hash = h;
 	t->v[i].pos = pos;
@@ -3219,14 +3175,8 @@ static void dom_tab_add(struct acl_dom_tab *t, uint64_t seed, const char *str,
 static uint32_t dom_tab_find(const struct acl_dom_tab *t, uint64_t seed,
 			     const char *str)
 {
-	uint64_t h = dom_hash(seed, str);
-	uint32_t i = (uint32_t)h & t->mask;
-
-	for (; t->v[i].pos != ACL_NO_POS; i = (i + 1) & t->mask) {
-		if (t->v[i].hash == h && !ascii_casecmp(t->v[i].str, str))
-			return t->v[i].pos;
-	}
-	return ACL_NO_POS;
+	/* A free slot holds ACL_NO_POS: not found. */
+	return t->v[dom_tab_slot(t, dom_hash(seed, str), str)].pos;
 }
 
 /*
@@ -3379,7 +3329,7 @@ static uint64_t index_seed(const void *salt)
 	struct timespec ts;
 	uint64_t seed;
 
-	if (getrandom(&seed, sizeof(seed), GRND_NONBLOCK) == sizeof(seed))
+	if (gwp_getrandom(&seed, sizeof(seed), GRND_NONBLOCK))
 		return seed;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return mix64((uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32) ^
@@ -3486,8 +3436,7 @@ static int parse_lines(struct acl_load *ld, char *text)
 		if (ld->reported)
 			;	/* the line's own message said it all */
 		else if (ld->include_failed)
-			fprintf(stderr, "acl: %s: line %u: failed to include a file\n",
-				ld->path, lineno);
+			acl_msg(ld->path, lineno, "failed to include a file");
 		else if (ld->path)
 			fprintf(stderr, "acl: %s: parse error on line %u: %s\n",
 				ld->path, lineno, strerror(-r));
@@ -4187,19 +4136,34 @@ void gwp_acl_destroy(struct gwp_acl *acl)
 #define CRIT_FAILS(r, has, neg, matched) ((r)->has && ((matched) == (r)->neg))
 
 /*
+ * True if @s matches @n: the regexp if @is_re, else the string, compared
+ * ignoring ASCII case if @caseless. A NULL @s never matches.
+ */
+static inline bool acl_name_match(const union acl_name *n, bool is_re,
+				  bool caseless, const char *s)
+{
+	if (!s)
+		return false;
+#ifdef CONFIG_PCRE
+	if (is_re)
+		return n->re && regex_match(n->re, s);
+#else
+	(void)is_re;
+#endif
+	if (!n->str)
+		return false;
+	return caseless ? !ascii_casecmp(s, n->str) : !strcmp(s, n->str);
+}
+
+/*
  * True if rule @r's -m domain criterion matches the requested hostname @dom
  * (exact, case-insensitive; or PCRE when --domain-regexp was used). Returns
  * false for a NULL @dom so a literal-IP request never matches a domain rule.
  */
 static bool domain_match(const struct gwp_acl_rule *r, const char *dom)
 {
-	if (!dom)
-		return false;
-#ifdef CONFIG_PCRE
-	if (r->domain_is_re)
-		return r->domain.re && regex_match(r->domain.re, dom);
-#endif
-	return r->domain.str && !ascii_casecmp(dom, r->domain.str);
+	return acl_name_match(&r->domain, r->domain_is_re, /*caseless=*/true,
+			      dom);
 }
 
 /*
@@ -4210,13 +4174,8 @@ static bool domain_match(const struct gwp_acl_rule *r, const char *dom)
  */
 static bool user_match(const struct gwp_acl_rule *r, const char *user)
 {
-	if (!user)
-		return false;
-#ifdef CONFIG_PCRE
-	if (r->user_is_re)
-		return r->user.re && regex_match(r->user.re, user);
-#endif
-	return r->user.str && !strcmp(user, r->user.str);
+	return acl_name_match(&r->user, r->user_is_re, /*caseless=*/false,
+			      user);
 }
 
 /*
@@ -4372,13 +4331,6 @@ static bool rule_matches(struct gwp_acl_rule *r,
 			   statistic_match(r, q->upstream_only));
 }
 
-/* Read a sockaddr's port (host byte order) regardless of family. */
-static uint16_t sa_port(const struct gwp_sockaddr *sa)
-{
-	return ntohs(sa->sa.sa_family == AF_INET ? sa->i4.sin_port
-						 : sa->i6.sin6_port);
-}
-
 /*
  * Compute the effective rewritten destination for a matched DNAT rule into
  * @req->dnat. The address and port are taken from the rule where set, otherwise
@@ -4391,31 +4343,24 @@ static void apply_dnat(struct gwp_acl_req *req, const struct gwp_acl_dnat *d)
 {
 	const struct gwp_sockaddr *base = req->target;
 	struct gwp_sockaddr out;
+	const void *ip = NULL;
 	uint16_t port;
 	int fam;
 
-	memset(&out, 0, sizeof(out));
 	fam = d->set_addr ? d->family : (base ? base->sa.sa_family : 0);
 	if (d->set_port)
 		port = d->port;
 	else
-		port = base ? sa_port(base) : 0;
+		port = base ? gwp_sockaddr_port_h(base) : 0;
 
-	if (fam == AF_INET) {
-		out.i4.sin_family = AF_INET;
-		if (d->set_addr)
-			memcpy(&out.i4.sin_addr, d->addr, 4);
-		else
-			out.i4.sin_addr = base->i4.sin_addr;
-		out.i4.sin_port = htons(port);
-	} else if (fam == AF_INET6) {
-		out.i6.sin6_family = AF_INET6;
-		if (d->set_addr)
-			memcpy(&out.i6.sin6_addr, d->addr, 16);
-		else
-			out.i6.sin6_addr = base->i6.sin6_addr;
-		out.i6.sin6_port = htons(port);
-	}
+	/* Read only for AF_INET or AF_INET6: fam is 0 when base is NULL. */
+	if (d->set_addr)
+		ip = d->addr;
+	else if (fam == AF_INET)
+		ip = &base->i4.sin_addr;
+	else if (fam == AF_INET6)
+		ip = &base->i6.sin6_addr;
+	gwp_sockaddr_set(&out, fam, ip, htons(port));
 
 	req->dnat = out;
 	req->dnat_port = d->set_port ? d->port : 0;
@@ -4517,6 +4462,20 @@ static enum gwp_acl_verdict __eval_chain(const struct acl_chain *c,
 }
 
 /*
+ * Drop what the rules decided for @req: a fresh OUTPUT evaluation starts
+ * from this, and a fail-closed REJECT must not leave any of it behind. One
+ * list for both, so a new result field cannot be missed in one of them.
+ */
+static inline void req_clear_result(struct gwp_acl_req *req)
+{
+	req->dnat_applied = false;
+	req->mark_set = false;
+	req->bind.set = false;
+	req->upstream = GWP_ACL_UPSTREAM_NONE;
+	req->upstream_pool = NULL;
+}
+
+/*
  * __eval_chain(), failing closed: if any regexp along the way could not be
  * decided (regex_match()), the rules this request met are not known, so it
  * is refused, whatever they would have said, and the verdict is not cached.
@@ -4536,11 +4495,7 @@ static enum gwp_acl_verdict eval_chain(const struct gwp_acl_ruleset *rs,
 	if (req->upstream_only)
 		req->upstream_unsure = true;
 
-	req->dnat_applied = false;
-	req->mark_set = false;
-	req->bind.set = false;
-	req->upstream = GWP_ACL_UPSTREAM_NONE;
-	req->upstream_pool = NULL;
+	req_clear_result(req);
 	req->cacheable = false;
 	return GWP_ACL_REJECT;
 }
@@ -4554,11 +4509,7 @@ static enum gwp_acl_verdict eval_output(struct gwp_acl *acl,
 	uint32_t gen;
 	uint8_t sum;
 
-	req->dnat_applied = false;
-	req->mark_set = false;
-	req->bind.set = false;
-	req->upstream = GWP_ACL_UPSTREAM_NONE;
-	req->upstream_pool = NULL;
+	req_clear_result(req);
 	req->upstream_unsure = false;
 	req->gen = 0;
 	req->cacheable = true;
